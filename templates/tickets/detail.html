@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Ticket #{{ ticket.pk }}{% endblock %}
+{% block content %}
+<p class="mb-2"><a href="{% url 'ticket-list' %}">Back to tickets</a></p>
+<div class="d-flex justify-content-between align-items-start mb-3">
+  <div>
+    <h1 class="h3 mb-1">#{{ ticket.pk }} {{ ticket.subject }}</h1>
+    <p class="text-secondary mb-0">{{ ticket.get_status_display }} · {{ ticket.get_priority_display }} · {{ ticket.get_category_display }}</p>
+  </div>
+</div>
+<div class="card mb-3">
+  <div class="card-body">
+    <h2 class="h5">Description</h2>
+    <p class="mb-0" style="white-space: pre-wrap;">{{ ticket.description }}</p>
+  </div>
+</div>
+<div class="row g-3">
+  <div class="col-md-6">
+    <div class="card h-100">
+      <div class="card-body">
+        <h2 class="h5">People</h2>
+        <dl class="row mb-0">
+          <dt class="col-5">Requester</dt>
+          <dd class="col-7">{{ ticket.requester_name }}<br>{{ ticket.requester_email }}</dd>
+          <dt class="col-5">Assignee</dt>
+          <dd class="col-7">{% if ticket.assignee %}{{ ticket.assignee.full_name }}{% else %}Unassigned{% endif %}</dd>
+          <dt class="col-5">Created by</dt>
+          <dd class="col-7">{{ ticket.created_by.full_name }}</dd>
+          <dt class="col-5">Collaborators</dt>
+          <dd class="col-7">
+            {% for collaborator in ticket.collaborators.all %}
+              <div>{{ collaborator.user.full_name }}</div>
+            {% empty %}
+              None
+            {% endfor %}
+          </dd>
+        </dl>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-6">
+    <div class="card h-100">
+      <div class="card-body">
+        <h2 class="h5">Response clock</h2>
+        <dl class="row mb-0">
+          <dt class="col-5">Cycle</dt>
+          <dd class="col-7">{{ ticket.sla_cycle_number }}</dd>
+          <dt class="col-5">Target</dt>
+          <dd class="col-7">{{ target_hours }} hour{{ target_hours|pluralize }}</dd>
+          <dt class="col-5">Running since</dt>
+          <dd class="col-7">{{ ticket.sla_running_since|date:"Y-m-d H:i" }} UTC</dd>
+          <dt class="col-5">Created</dt>
+          <dd class="col-7">{{ ticket.created_at|date:"Y-m-d H:i" }} UTC</dd>
+        </dl>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}

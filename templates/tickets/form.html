@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}New ticket{% endblock %}
+{% block content %}
+<div class="row justify-content-center">
+  <div class="col-lg-8">
+    <h1 class="h3 mb-3">New ticket</h1>
+    <form method="post" class="card card-body" novalidate>
+      {% csrf_token %}
+      {% for field in form %}
+        <div class="mb-3">
+          <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+          {{ field.errors }}
+          {% if field.name == "description" %}
+            <textarea class="form-control" name="{{ field.name }}" id="{{ field.id_for_label }}" rows="6" required>{{ field.value|default:'' }}</textarea>
+          {% elif field.name == "priority" or field.name == "category" or field.name == "assignee" %}
+            <select class="form-select" name="{{ field.name }}" id="{{ field.id_for_label }}" {% if field.field.required %}required{% endif %}>
+              {% if field.name == "assignee" %}
+                <option value="">Unassigned</option>
+              {% endif %}
+              {% for value, label in field.field.choices %}
+                {% if value %}
+                  <option value="{{ value }}" {% if field.value|stringformat:"s" == value|stringformat:"s" %}selected{% endif %}>{{ label }}</option>
+                {% endif %}
+              {% endfor %}
+            </select>
+            {% if field.help_text %}<div class="form-text">{{ field.help_text }}</div>{% endif %}
+          {% else %}
+            <input
+              class="form-control"
+              type="{% if field.name == 'requester_email' %}email{% else %}text{% endif %}"
+              name="{{ field.name }}"
+              id="{{ field.id_for_label }}"
+              value="{{ field.value|default:'' }}"
+              maxlength="{{ field.field.max_length }}"
+              required
+            >
+          {% endif %}
+        </div>
+      {% endfor %}
+      <div>
+        <button class="btn btn-primary" type="submit">Create ticket</button>
+        <a class="btn btn-link" href="{% url 'ticket-list' %}">Cancel</a>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% block title %}Tickets{% endblock %}
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mb-3">
+  <div>
+    <h1 class="h3 mb-1">Tickets</h1>
+    <p class="text-secondary mb-0">
+      {% if user.role == "supervisor" %}
+        Every ticket that is not archived. {{ ticket_count }} shown.
+      {% else %}
+        Tickets where you are the assignee or a collaborator. {{ ticket_count }} shown.
+      {% endif %}
+    </p>
+  </div>
+  <a class="btn btn-primary" href="{% url 'ticket-create' %}">New ticket</a>
+</div>
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-hover mb-0">
+      <thead>
+        <tr>
+          <th>ID</th>
+          <th>Subject</th>
+          <th>Status</th>
+          <th>Priority</th>
+          <th>Category</th>
+          <th>Assignee</th>
+          <th>Updated (UTC)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for ticket in tickets %}
+          <tr>
+            <td>{{ ticket.pk }}</td>
+            <td><a href="{% url 'ticket-detail' ticket.pk %}">{{ ticket.subject }}</a></td>
+            <td>{{ ticket.get_status_display }}</td>
+            <td>{{ ticket.get_priority_display }}</td>
+            <td>{{ ticket.get_category_display }}</td>
+            <td>{% if ticket.assignee %}{{ ticket.assignee.full_name }}{% else %}Unassigned{% endif %}</td>
+            <td>{{ ticket.updated_at|date:"Y-m-d H:i" }}</td>
+          </tr>
+        {% empty %}
+          <tr>
+            <td colspan="7" class="text-secondary">No tickets in this queue.</td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}
