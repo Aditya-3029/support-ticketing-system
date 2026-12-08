@@ -10,9 +10,19 @@ class ActiveUserChoiceField(forms.ModelChoiceField):
 
 
 class TicketCreateForm(forms.Form):
-    subject = forms.CharField(max_length=200)
-    description = forms.CharField(widget=forms.Textarea(attrs={"rows": 6}))
-    requester_name = forms.CharField(max_length=200, label="Requester name")
+    subject = forms.CharField(
+        max_length=200,
+        error_messages={"required": "Enter a subject."},
+    )
+    description = forms.CharField(
+        widget=forms.Textarea(attrs={"rows": 6}),
+        error_messages={"required": "Enter a description."},
+    )
+    requester_name = forms.CharField(
+        max_length=200,
+        label="Requester name",
+        error_messages={"required": "Enter the requester's name."},
+    )
     requester_email = forms.EmailField(label="Requester email")
     priority = forms.ChoiceField(choices=Ticket.Priority.choices, initial=Ticket.Priority.NORMAL)
     category = forms.ChoiceField(choices=Ticket.Category.choices)

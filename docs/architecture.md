@@ -25,3 +25,8 @@ For deployment, `render.yaml` describes one Render web service running Gunicorn.
 Replies, edits, status transitions, pause/resume SLA behavior, immutable event history, alert acknowledgement, dashboard analytics, bulk actions, CSV export, search/filter/sort/pagination, and a public deployment are later work or require provider credentials. No customer login or self-registration is planned. The assignment's stretch goals are excluded.
 
 The existing scaffold includes a read-only ticket detail view; Session 1 work did not add ticket lifecycle or reply controls.
+
+## Existing extension points for later sessions
+
+- `tickets.views.ticket_detail` and the existing `ticket-detail` URL already load the ticket, assignee, creator, and collaborator names. They call `can_view_ticket` and return the same 404 for an unrelated agent. Session 2 should extend this view and template with replies, edit/archive controls, and the timeline instead of adding a second detail route or duplicating access checks.
+- `tickets.services.create_ticket` currently inserts a New ticket and its first `SlaCycle` in one transaction. It sets `sla_cycle_number`, the priority-derived target from `tickets.constants.SLA_TARGET_SECONDS`, zero elapsed seconds, `sla_running_since`, and the `sla_cycle` link. Session 4 should build pause/resume/end/reopen handling around this active cycle and these cache fields; it should not create a second initial cycle path. Session 2 status changes will need to leave the clock fields alone until the SLA service is implemented.

@@ -8,7 +8,26 @@ venv/
 .venv/
 staticfiles/
 .env
-.env.local
-.env.*.local
+.env.*
+*.env
+*.env.*
+!.env.example
 *.log
 .DS_Store
+
+# Local database files and dumps
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.backup
+*.bak
+
+# Private keys and common cloud credential files
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+secrets*.json
+service-account*.json

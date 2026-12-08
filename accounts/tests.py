@@ -42,6 +42,14 @@ class LoginTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(get_user(self.client).is_authenticated)
 
+    def test_unknown_email_does_not_start_a_session(self):
+        response = self.client.post(
+            reverse("login"),
+            {"username": "unknown@example.com", "password": "test-pass-123"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(get_user(self.client).is_authenticated)
+
     def test_inactive_user_cannot_sign_in(self):
         self.user.is_active = False
         self.user.save(update_fields=["is_active"])

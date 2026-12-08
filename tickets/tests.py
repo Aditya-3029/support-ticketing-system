@@ -1,4 +1,7 @@
+from io import StringIO
+
 from django.core.exceptions import ValidationError
+from django.core.management import call_command
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
@@ -133,6 +136,25 @@ class TicketCreateTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(Ticket.objects.count(), 0)
         self.assertContains(response, "Enter a subject.")
+
+
+class SeedCommandTests(TestCase):
+    def test_seed_creates_demo_data_and_is_idempotent(self):
+        call_command("seed", stdout=StringIO())
+
+        self.assertEqual(User.objects.count(), 3)
+        self.assertEqual(User.objects.filter(role=User.Role.SUPERVISOR).count(), 1)
+        self.assertEqual(User.objects.filter(role=User.Role.AGENT).count(), 2)
+        self.assertEqual(Ticket.objects.count(), 5)
+        self.assertEqual(TicketCollaborator.objects.count(), 1)
+        archived = Ticket.objects.get(subject="Old keyboard request")
+        self.assertIsNotNone(archived.archived_at)
+
+        call_command("seed", stdout=StringIO())
+
+        self.assertEqual(User.objects.count(), 3)
+        self.assertEqual(Ticket.objects.count(), 5)
+        self.assertEqual(TicketCollaborator.objects.count(), 1)
 
 
 def _user(email, role, full_name):
