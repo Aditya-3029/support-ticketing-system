@@ -16,7 +16,7 @@ from tickets.lifecycle import (
     reactivate_cycle,
     resume_clock,
 )
-from tickets.models import Reply, SlaCycle, Ticket, TicketEvent
+from tickets.models import Reply, SlaCycle, Ticket, TicketCollaborator, TicketEvent
 from tickets.permissions import can_act_on_ticket
 
 
@@ -256,6 +256,77 @@ def restore_ticket(*, actor, ticket_id):
         ticket.save()
         record_event(ticket, actor, TicketEvent.EventType.RESTORE)
     return ticket
+
+
+def add_collaborator(*, actor, ticket_id, collaborator_id):
+    _require_supervisor(actor)
+    with transaction.atomic():
+        ticket, _cycle = _lock_action_ticket(actor, ticket_id)
+        collaborator = _active_agent(collaborator_id)
+        if ticket.assignee_id == collaborator.pk:
+            raise ValidationError("The primary assignee cannot also be a collaborator.")
+        if TicketCollaborator.objects.filter(ticket=ticket, user=collaborator).exists():
+            raise ValidationError("This agent is already a collaborator.")
+        return TicketCollaborator.objects.create(
+            ticket=ticket,
+            user=collaborator,
+            added_by=actor,
+        )
+
+
+def remove_collaborator(*, actor, ticket_id, collaborator_id):
+    _require_supervisor(actor)
+    with transaction.atomic():
+        ticket, _cycle = _lock_action_ticket(actor, ticket_id)
+        collaborator = TicketCollaborator.objects.filter(
+            ticket=ticket,
+            user_id=collaborator_id,
+        ).first()
+        if collaborator is None:
+            raise ValidationError("This agent is not a collaborator on the ticket.")
+        collaborator.delete()
+
+
+def reassign_ticket(*, actor, ticket_id, new_assignee_id):
+    _require_supervisor(actor)
+    with transaction.atomic():
+        ticket, _cycle = _lock_action_ticket(actor, ticket_id)
+        new_assignee = _active_agent(new_assignee_id)
+        old_assignee_id = ticket.assignee_id
+        if old_assignee_id == new_assignee.pk:
+            raise ValidationError("The ticket is already assigned to this agent.")
+
+        # A user can be represented by only one of these two access paths.
+        TicketCollaborator.objects.filter(
+            ticket=ticket,
+            user=new_assignee,
+        ).delete()
+        ticket.assignee = new_assignee
+        ticket.save()
+        record_event(
+            ticket,
+            actor,
+            TicketEvent.EventType.REASSIGNMENT,
+            old_assignee_id=old_assignee_id,
+            new_assignee=new_assignee,
+        )
+    return ticket
+
+
+def _require_supervisor(actor):
+    if not actor.is_authenticated or not actor.is_active or actor.role != User.Role.SUPERVISOR:
+        raise PermissionDenied("Only supervisors can manage collaborators or reassign tickets.")
+
+
+def _active_agent(user_id):
+    user = User.objects.filter(
+        pk=user_id,
+        role=User.Role.AGENT,
+        is_active=True,
+    ).first()
+    if user is None:
+        raise ValidationError("Choose an active agent.")
+    return user
 
 
 def _lock_action_ticket(actor, ticket_id):

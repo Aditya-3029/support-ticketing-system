@@ -48,3 +48,12 @@ No implementation decision has been reversed in Session 1. The README requires d
 - PostgreSQL row triggers reject UPDATE/DELETE on replies and ticket events. This enforces append-only history below the Django ORM as approved.
 - Session 2 adds event fields for reassignment history, while the reassignment action itself remains in Session 3 as the roadmap specifies.
 - No approved architectural or business decision was changed. No new policy values were inferred beyond the already approved/configured seven-day window and status rules.
+
+## Session 3 approved implementation decisions
+
+- Collaborator management and reassignment are supervisor-only in both forms/views and services. Collaborators must be active agents.
+- Reassigning to a current collaborator removes that collaborator row in the same transaction, then sets them as primary assignee and inserts a reassignment event. A same-assignee request is rejected without an event.
+- Collaborator additions/removals do not create timeline events in this session, per the user's explicit approval. Existing assigned-or-collaborator visibility remains unchanged.
+- Queue query parameters are GET-based. `visible_tickets()` is the base queryset; supported search fields and filters only narrow it. Sort values are allow-listed, with priority descending as urgent/high/normal/low, and stable primary-key tie-breaking.
+- Page size is fixed at 25. Pagination is server-side and preserves search/filter/sort parameters.
+- Existing models and event fields met the requirements; no migration or dependency was needed.

@@ -11,4 +11,11 @@ urlpatterns = [
     path("<int:ticket_id>/transition/", views.ticket_transition, name="ticket-transition"),
     path("<int:ticket_id>/archive/", views.ticket_archive, name="ticket-archive"),
     path("<int:ticket_id>/restore/", views.ticket_restore, name="ticket-restore"),
+    path("<int:ticket_id>/collaborators/add/", views.ticket_collaborator_add, name="ticket-collaborator-add"),
+    path(
+        "<int:ticket_id>/collaborators/<int:collaborator_id>/remove/",
+        views.ticket_collaborator_remove,
+        name="ticket-collaborator-remove",
+    ),
+    path("<int:ticket_id>/reassign/", views.ticket_reassign, name="ticket-reassign"),
 ]

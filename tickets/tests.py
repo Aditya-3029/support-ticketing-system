@@ -13,11 +13,20 @@ from accounts.models import User
 from tickets.constants import SLA_TARGET_SECONDS
 from tickets.models import Reply, SlaCycle, Ticket, TicketCollaborator, TicketEvent
 from tickets.services import (
-    add_reply, archive_ticket, create_ticket, edit_ticket, restore_ticket,
+    add_collaborator,
+    add_reply,
+    archive_ticket,
+    create_ticket,
+    edit_ticket,
+    reassign_ticket,
+    remove_collaborator,
+    restore_ticket,
     transition_ticket,
 )
 from tickets.lifecycle import LEGAL_TRANSITIONS
 from tickets.history import ticket_timeline
+from tickets.forms import TicketQueueFilterForm
+from tickets.permissions import can_view_ticket
 
 
 class QueueAccessTests(TestCase):
@@ -358,6 +367,350 @@ class TicketMutationTests(TestCase):
         self.assertRedirects(response, reverse("ticket-detail", args=[self.ticket.pk]))
         self.ticket.refresh_from_db()
         self.assertEqual(self.ticket.status, Ticket.Status.RESOLVED)
+
+
+class CollaboratorAndReassignmentTests(TestCase):
+    def setUp(self):
+        self.supervisor = _user("supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.agent = _user("agent@example.com", User.Role.AGENT, "Agent")
+        self.other_agent = _user("other@example.com", User.Role.AGENT, "Other agent")
+        self.ticket = _create(self.supervisor, "Assignment ticket", assignee=self.agent)
+
+    def test_supervisor_adds_and_removes_collaborator(self):
+        add_collaborator(
+            actor=self.supervisor,
+            ticket_id=self.ticket.pk,
+            collaborator_id=self.other_agent.pk,
+        )
+        relation = TicketCollaborator.objects.get(ticket=self.ticket, user=self.other_agent)
+        self.assertEqual(relation.added_by, self.supervisor)
+        remove_collaborator(
+            actor=self.supervisor,
+            ticket_id=self.ticket.pk,
+            collaborator_id=self.other_agent.pk,
+        )
+        self.assertFalse(TicketCollaborator.objects.filter(ticket=self.ticket).exists())
+
+    def test_duplicate_and_primary_assignee_collaborator_are_rejected(self):
+        add_collaborator(
+            actor=self.supervisor,
+            ticket_id=self.ticket.pk,
+            collaborator_id=self.other_agent.pk,
+        )
+        with self.assertRaisesMessage(ValidationError, "already a collaborator"):
+            add_collaborator(
+                actor=self.supervisor,
+                ticket_id=self.ticket.pk,
+                collaborator_id=self.other_agent.pk,
+            )
+        with self.assertRaisesMessage(ValidationError, "primary assignee"):
+            add_collaborator(
+                actor=self.supervisor,
+                ticket_id=self.ticket.pk,
+                collaborator_id=self.agent.pk,
+            )
+        self.assertEqual(TicketCollaborator.objects.filter(ticket=self.ticket).count(), 1)
+
+    def test_remove_does_not_remove_access_when_user_is_still_assignee(self):
+        # Simulate a legacy/externally-created overlap to verify the access rule.
+        TicketCollaborator.objects.create(
+            ticket=self.ticket,
+            user=self.agent,
+            added_by=self.supervisor,
+        )
+        remove_collaborator(
+            actor=self.supervisor,
+            ticket_id=self.ticket.pk,
+            collaborator_id=self.agent.pk,
+        )
+        self.assertTrue(self.ticket.assignee_id == self.agent.pk)
+        self.assertTrue(can_view_ticket(self.agent, self.ticket))
+
+    def test_agent_cannot_manage_collaborators_or_reassign_by_forged_posts(self):
+        self.client.force_login(self.agent)
+        add_response = self.client.post(
+            reverse("ticket-collaborator-add", args=[self.ticket.pk]),
+            {"collaborator": self.other_agent.pk},
+        )
+        remove_response = self.client.post(
+            reverse("ticket-collaborator-remove", args=[self.ticket.pk, self.other_agent.pk]),
+        )
+        reassign_response = self.client.post(
+            reverse("ticket-reassign", args=[self.ticket.pk]),
+            {"assignee": self.other_agent.pk},
+        )
+        self.assertEqual(add_response.status_code, 403)
+        self.assertEqual(remove_response.status_code, 403)
+        self.assertEqual(reassign_response.status_code, 403)
+        self.assertFalse(TicketCollaborator.objects.filter(ticket=self.ticket).exists())
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.assignee, self.agent)
+
+    def test_management_controls_render_only_for_supervisors(self):
+        self.client.force_login(self.supervisor)
+        supervisor_page = self.client.get(reverse("ticket-detail", args=[self.ticket.pk]))
+        self.assertContains(supervisor_page, "Add active agent as collaborator")
+        self.assertContains(supervisor_page, "Reassign to an active agent")
+        self.client.force_login(self.agent)
+        agent_page = self.client.get(reverse("ticket-detail", args=[self.ticket.pk]))
+        self.assertNotContains(agent_page, "Add active agent as collaborator")
+        self.assertNotContains(agent_page, "Reassign to an active agent")
+
+    def test_collaborator_cannot_manage_collaborators_even_on_accessible_ticket(self):
+        TicketCollaborator.objects.create(
+            ticket=self.ticket,
+            user=self.other_agent,
+            added_by=self.supervisor,
+        )
+        self.client.force_login(self.other_agent)
+        response = self.client.post(
+            reverse("ticket-collaborator-remove", args=[self.ticket.pk, self.other_agent.pk]),
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(TicketCollaborator.objects.filter(ticket=self.ticket, user=self.other_agent).exists())
+
+    def test_only_active_agents_can_become_collaborators_or_assignees(self):
+        self.other_agent.is_active = False
+        self.other_agent.save(update_fields=["is_active"])
+        with self.assertRaisesMessage(ValidationError, "active agent"):
+            add_collaborator(
+                actor=self.supervisor,
+                ticket_id=self.ticket.pk,
+                collaborator_id=self.other_agent.pk,
+            )
+        with self.assertRaisesMessage(ValidationError, "active agent"):
+            reassign_ticket(
+                actor=self.supervisor,
+                ticket_id=self.ticket.pk,
+                new_assignee_id=self.other_agent.pk,
+            )
+        with self.assertRaises(ValidationError):
+            add_collaborator(
+                actor=self.supervisor,
+                ticket_id=self.ticket.pk,
+                collaborator_id=self.supervisor.pk,
+            )
+        with self.assertRaises(ValidationError):
+            reassign_ticket(
+                actor=self.supervisor,
+                ticket_id=self.ticket.pk,
+                new_assignee_id=self.supervisor.pk,
+            )
+
+    def test_supervisor_reassigns_unassigned_ticket_and_records_history(self):
+        ticket = _create(self.supervisor, "Unassigned ticket")
+        result = reassign_ticket(
+            actor=self.supervisor,
+            ticket_id=ticket.pk,
+            new_assignee_id=self.agent.pk,
+        )
+        result.refresh_from_db()
+        event = TicketEvent.objects.get(ticket=result, event_type=TicketEvent.EventType.REASSIGNMENT)
+        self.assertEqual(result.assignee, self.agent)
+        self.assertIsNone(event.old_assignee)
+        self.assertEqual(event.new_assignee, self.agent)
+        self.assertEqual(event.actor, self.supervisor)
+
+    def test_reassigning_to_collaborator_promotes_them_atomically(self):
+        TicketCollaborator.objects.create(
+            ticket=self.ticket,
+            user=self.other_agent,
+            added_by=self.supervisor,
+        )
+        result = reassign_ticket(
+            actor=self.supervisor,
+            ticket_id=self.ticket.pk,
+            new_assignee_id=self.other_agent.pk,
+        )
+        result.refresh_from_db()
+        self.assertEqual(result.assignee, self.other_agent)
+        self.assertFalse(TicketCollaborator.objects.filter(ticket=result, user=self.other_agent).exists())
+        self.assertTrue(TicketEvent.objects.filter(
+            ticket=result,
+            event_type=TicketEvent.EventType.REASSIGNMENT,
+            old_assignee=self.agent,
+            new_assignee=self.other_agent,
+            actor=self.supervisor,
+        ).exists())
+        self.client.force_login(self.supervisor)
+        detail = self.client.get(reverse("ticket-detail", args=[result.pk]))
+        self.assertContains(detail, "Reassigned from Agent to Other agent")
+
+    def test_reassignment_rejects_noop_and_agents(self):
+        with self.assertRaisesMessage(ValidationError, "already assigned"):
+            reassign_ticket(
+                actor=self.supervisor,
+                ticket_id=self.ticket.pk,
+                new_assignee_id=self.agent.pk,
+            )
+        with self.assertRaises(PermissionDenied):
+            reassign_ticket(
+                actor=self.agent,
+                ticket_id=self.ticket.pk,
+                new_assignee_id=self.other_agent.pk,
+            )
+
+    def test_reassignment_rolls_back_ticket_and_collaborator_if_event_insert_fails(self):
+        TicketCollaborator.objects.create(
+            ticket=self.ticket,
+            user=self.other_agent,
+            added_by=self.supervisor,
+        )
+        with patch("tickets.services.record_event", side_effect=ValidationError("event failure")):
+            with self.assertRaisesMessage(ValidationError, "event failure"):
+                reassign_ticket(
+                    actor=self.supervisor,
+                    ticket_id=self.ticket.pk,
+                    new_assignee_id=self.other_agent.pk,
+                )
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.assignee, self.agent)
+        self.assertTrue(TicketCollaborator.objects.filter(ticket=self.ticket, user=self.other_agent).exists())
+        self.assertFalse(TicketEvent.objects.filter(ticket=self.ticket, event_type=TicketEvent.EventType.REASSIGNMENT).exists())
+
+
+class TicketQueueQueryTests(TestCase):
+    def setUp(self):
+        self.supervisor = _user("supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.other_supervisor = _user("other-supervisor@example.com", User.Role.SUPERVISOR, "Other supervisor")
+        self.agent = _user("agent@example.com", User.Role.AGENT, "Agent")
+        self.other_agent = _user("other@example.com", User.Role.AGENT, "Other agent")
+
+    def test_supervisor_can_filter_tickets_assigned_to_another_supervisor(self):
+        assigned = _create(self.supervisor, "Supervisor assignee", assignee=self.other_supervisor)
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("ticket-list"), {"assignee": self.other_supervisor.pk})
+        self.assertEqual(_subjects(response), [assigned.subject])
+
+    def test_supervisor_can_filter_tickets_assigned_to_an_inactive_user(self):
+        assigned = _create(self.supervisor, "Inactive assignee", assignee=self.other_agent)
+        self.other_agent.is_active = False
+        self.other_agent.save(update_fields=["is_active"])
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("ticket-list"), {"assignee": self.other_agent.pk})
+        self.assertEqual(_subjects(response), [assigned.subject])
+
+    def test_assignee_choices_include_active_staff_and_only_assigned_inactive_users(self):
+        inactive_assigned = _user("inactive-assigned@example.com", User.Role.AGENT, "Inactive assigned")
+        inactive_unassigned = _user("inactive-empty@example.com", User.Role.AGENT, "Inactive empty")
+        inactive_unassigned.is_active = False
+        inactive_unassigned.save(update_fields=["is_active"])
+        _create(self.supervisor, "Assigned to inactive", assignee=inactive_assigned)
+        inactive_assigned.is_active = False
+        inactive_assigned.save(update_fields=["is_active"])
+
+        choices = set(
+            TicketQueueFilterForm().fields["assignee"].queryset.values_list("pk", flat=True)
+        )
+        self.assertIn(self.agent.pk, choices)
+        self.assertIn(self.other_agent.pk, choices)
+        self.assertIn(self.supervisor.pk, choices)
+        self.assertIn(self.other_supervisor.pk, choices)
+        self.assertIn(inactive_assigned.pk, choices)
+        self.assertNotIn(inactive_unassigned.pk, choices)
+
+    def test_search_matches_subject_description_requester_name_and_email(self):
+        records = (
+            _create(self.agent, "needle in subject"),
+            _create(self.agent, "Description match"),
+            _create(self.agent, "Name match"),
+            _create(self.agent, "Email match"),
+        )
+        records[1].description = "The needle is in the description."
+        records[2].requester_name = "Needle requester"
+        records[3].requester_email = "needle@example.com"
+        for ticket in records[1:]:
+            ticket.save()
+        self.client.force_login(self.agent)
+        response = self.client.get(reverse("ticket-list"), {"q": "needle"})
+        self.assertEqual(set(_subjects(response)), {ticket.subject for ticket in records})
+
+    def test_multiple_filters_combine(self):
+        matching = _create(self.agent, "Combined filters")
+        matching.status = Ticket.Status.OPEN
+        matching.priority = Ticket.Priority.URGENT
+        matching.category = Ticket.Category.BILLING
+        matching.save()
+        _create(self.agent, "Wrong priority")
+        self.client.force_login(self.agent)
+        response = self.client.get(reverse("ticket-list"), {
+            "status": Ticket.Status.OPEN,
+            "priority": Ticket.Priority.URGENT,
+            "category": Ticket.Category.BILLING,
+            "assignee": self.agent.pk,
+        })
+        self.assertEqual(_subjects(response), [matching.subject])
+        self.assertEqual(response.context["ticket_count"], 1)
+
+    def test_search_and_filters_never_expand_agent_scope(self):
+        restricted = _create(self.other_agent, "restricted unique phrase")
+        self.client.force_login(self.agent)
+        response = self.client.get(reverse("ticket-list"), {
+            "q": "restricted unique phrase",
+            "assignee": self.other_agent.pk,
+        })
+        self.assertEqual(response.context["ticket_count"], 0)
+        self.assertEqual(list(response.context["tickets"]), [])
+        self.assertNotIn(restricted.subject, _subjects(response))
+
+    def test_blank_assignee_filter_preserves_all_assignees_including_unassigned(self):
+        unassigned = _create(self.supervisor, "Still unassigned")
+        assigned = _create(self.supervisor, "Has assignee", assignee=self.agent)
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("ticket-list"), {"assignee": ""})
+        self.assertEqual(set(_subjects(response)), {unassigned.subject, assigned.subject})
+
+    def test_priority_sort_has_explicit_urgent_to_low_order(self):
+        tickets = []
+        for priority in (Ticket.Priority.LOW, Ticket.Priority.URGENT, Ticket.Priority.NORMAL, Ticket.Priority.HIGH):
+            ticket = _create(self.supervisor, f"Priority {priority}", assignee=self.agent)
+            ticket.priority = priority
+            ticket.save(update_fields=["priority", "updated_at"])
+            tickets.append(ticket)
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("ticket-list"), {"sort": "priority"})
+        priorities = [ticket.priority for ticket in response.context["tickets"]]
+        self.assertEqual(priorities, ["urgent", "high", "normal", "low"])
+
+    def test_invalid_sort_is_rejected_and_uses_safe_default(self):
+        old = _create(self.supervisor, "Older", assignee=self.agent)
+        recent = _create(self.supervisor, "Recent", assignee=self.agent)
+        Ticket.objects.filter(pk=old.pk).update(updated_at=timezone.now() - timedelta(days=1))
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("ticket-list"), {"sort": "assignee__email"})
+        self.assertIn("sort", response.context["filter_form"].errors)
+        results = list(response.context["tickets"])
+        self.assertEqual(results[:2], [recent, old])
+
+    def test_all_listed_sort_options_are_safe_and_accepted(self):
+        self.client.force_login(self.supervisor)
+        for sort, _label in TicketQueueFilterForm.SORT_CHOICES:
+            with self.subTest(sort=sort):
+                response = self.client.get(reverse("ticket-list"), {"sort": sort})
+                self.assertEqual(response.status_code, 200)
+                self.assertNotIn("sort", response.context["filter_form"].errors)
+
+    def test_pagination_is_sliced_and_preserves_search_filter_and_sort(self):
+        for index in range(30):
+            _create(self.supervisor, f"Page record {index:02}", assignee=self.agent)
+        self.client.force_login(self.supervisor)
+        params = {"q": "Page record", "priority": "high", "sort": "created"}
+        response = self.client.get(reverse("ticket-list"), params)
+        page_tickets = response.context["tickets"]
+        self.assertEqual(len(page_tickets), 25)
+        self.assertEqual(page_tickets.query.low_mark, 0)
+        self.assertEqual(page_tickets.query.high_mark, 25)
+        self.assertEqual(response.context["ticket_count"], 30)
+        query = response.context["pagination_query"]
+        self.assertIn("q=Page+record", query)
+        self.assertIn("priority=high", query)
+        self.assertIn("sort=created", query)
+        self.assertNotIn("page=", query)
+        self.assertContains(response, "page=2")
+
+        second_page = self.client.get(reverse("ticket-list"), {**params, "page": "2"})
+        self.assertEqual(second_page.context["page_obj"].number, 2)
+        self.assertEqual(len(second_page.context["tickets"]), 5)
 def _user(email, role, full_name):
     return User.objects.create_user(
         email=email,

@@ -46,10 +46,18 @@ Priority edits change the ticket's target and the target on an active cycle with
 
 ## History and immutability
 
-`TicketEvent` stores status transitions, field edits, replies, archive/restore, and the fields required to record reassignment. Reply events link to one reply. Each event stores its actor and timestamp. The detail page renders the event stream chronologically. PostgreSQL triggers reject every row-level UPDATE or DELETE on `tickets_reply` and `tickets_ticketevent`; the admin registrations are read-only too. The Session 3 reassignment action will use the existing event shape.
+`TicketEvent` stores status transitions, field edits, replies, archive/restore, and reassignment. Reply events link to one reply. Each event stores its actor and timestamp. The detail page renders the event stream chronologically. PostgreSQL triggers reject every row-level UPDATE or DELETE on `tickets_reply` and `tickets_ticketevent`; the admin registrations are read-only too.
+
+## Collaborators, reassignment, and queue query
+
+Only supervisors can add/remove collaborators or reassign tickets; the restriction is checked in both the UI and service layer. Collaborators must be active agents. The service rejects duplicate membership and prevents the primary assignee from also appearing as a collaborator. Removing a collaborator deletes only the collaborator relationship; primary-assignee access continues through the independent assignee check.
+
+Reassignment locks the ticket row, validates an active agent target, removes that target's collaborator row if present, changes the assignee, and inserts an immutable reassignment event with old assignee, new assignee, and actor in one transaction. A failure rolls back all three changes. Reassignment is recorded in the existing timeline.
+
+The queue query begins with `visible_tickets(user)` and then applies validated GET search and filters. Search uses case-insensitive matching on subject, description, requester name, and requester email. Status, priority, category, and assignee filters are applied in SQL. Sort values come from a fixed allow-list; priority uses urgent/high/normal/low ordering and ties use the ticket key. Django's paginator slices the queryset in PostgreSQL at 25 rows per page. Pagination links retain the other query parameters. No JavaScript or additional dependency is needed.
 
 ## Deployment and scope
 
 Local settings load PostgreSQL credentials and Django settings from environment variables (locally through ignored `.env`). `render.yaml` prepares a Render/Gunicorn service; Supabase PostgreSQL and Render have not been provisioned from the workspace. Bootstrap remains CDN-loaded.
 
-Session 2 adds detail editing, replies, lifecycle operations, SLA pause/resume, and immutable history. Search/filter/sort/pagination, collaborator changes and reassignment, alerts/dashboard, bulk actions, and CSV remain later sessions. There is no customer login, email delivery, or public reply portal in this scope.
+Sessions 1–3 cover the foundation, lifecycle/history, collaborator and reassignment controls, and server-side queue search/filter/sort/pagination. SLA alerts/dashboard, bulk actions, CSV, and final deployment remain later sessions. There is no customer login, email delivery, or public reply portal in this scope.

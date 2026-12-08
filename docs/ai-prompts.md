@@ -116,4 +116,142 @@ The initial recursive inspection did not exclude `venv`, so it emitted a very la
 
 ### Work performed
 
-Extended the existing detail route and created transactional services for edits, replies, status transitions, archive/restore, and SLA pause/resume. Added Reply and TicketEvent models, database immutability triggers, chronological timeline rendering, and tests. Session 3 reassignment UI and Sessions 3–5 features were left out. Session 2 work remains uncommitted as requested.
+Extended the existing detail route and created transactional services for edits, replies, status transitions, archive/restore, and SLA pause/resume. Added Reply and TicketEvent models, database immutability triggers, chronological timeline rendering, and tests. Session 3 reassignment UI and Sessions 3–5 features were left out. The changes were initially left uncommitted as requested, then committed and pushed as `06a057cdcf877be8aca508ef15506bf69dada806` after a separate approval.
+
+## Session 3 — Collaborators, reassignment, and queue
+
+### Actual user prompt
+
+> The Session 3 plan is approved with these final decisions:
+>
+> 1. **Collaborator management is supervisor-only.** Agents cannot add or remove collaborators, even on tickets they can access.
+> 2. If a supervisor reassigns a ticket to someone who is already a collaborator, automatically remove that user's collaborator membership in the same transaction. They become the primary assignee.
+> 3. Collaborator additions/removals do not need separate immutable timeline events in this session. Reassignment must still generate the existing immutable reassignment event.
+>
+> ## Implement Session 3
+>
+> Implement the approved plan:
+>
+> ### A. Collaborators
+>
+> - Supervisors can add and remove active agents as collaborators.
+> - Prevent duplicate collaborators.
+> - Prevent the primary assignee from also being a collaborator.
+> - Preserve existing ticket visibility rules.
+> - Agents cannot manage collaborators through either UI or forged requests.
+>
+> ### B. Reassignment
+>
+> - Supervisors only.
+> - Allow assigning to active agents, including unassigned tickets.
+> - Reject invalid users, inactive users, supervisors and no-op reassignment.
+> - If the new assignee is already a collaborator, remove that membership atomically.
+> - Record old assignee, new assignee and actor in immutable ticket history.
+> - Ticket update, collaborator removal and history event must be in one transaction.
+>
+> ### C. Queue
+>
+> Implement server-side:
+>
+> - Search subject, description, requester name and requester email.
+> - Filters: status, priority, category and assignee.
+> - Sorting: created date, updated date, priority and status.
+> - Explicit priority ordering: urgent, high, normal, low.
+> - Safe sort allow-list and stable tie-breaking.
+> - Pagination.
+> - Preserve search, filter and sort parameters in pagination links.
+>
+> Always apply `visible_tickets(request.user)` before filtering, sorting and pagination. Never allow search or filter parameters to expand access.
+>
+> ### D. Tests
+>
+> Implement the tests from the approved plan, including:
+>
+> - Supervisor/agent permissions.
+> - Collaborator invariants.
+> - Reassignment history and transaction rollback.
+> - Reassignment to an existing collaborator.
+> - Combined search and filters.
+> - Role-scoped query results.
+> - Sort validation and priority ordering.
+> - Pagination and parameter preservation.
+> - Regression tests for Sessions 1 and 2.
+>
+> ### E. Documentation
+>
+> Update the existing documentation with actual implemented behavior and test results. Record the actual implementation prompt in `docs/ai-prompts.md`.
+>
+> ## Constraints
+>
+> - Do not implement Session 4 or Session 5 features.
+> - Do not introduce new dependencies without a strong reason.
+> - Prefer existing architecture and conventions.
+> - Add migrations only if genuinely required.
+> - Do not commit, push, pull, or modify Git history.
+>
+> ## Verification
+>
+> Run:
+>
+> - Full Django test suite against PostgreSQL.
+> - `python manage.py check`
+> - `python manage.py makemigrations --check --dry-run`
+> - `git diff --check`
+>
+> Report modified files, migration details, test results, and any remaining issues.
+>
+> Stop after implementation and verification. Do not commit or push; wait for my review.
+
+### Work performed
+
+Implemented supervisor-only collaborator controls, transactional reassignment with collaborator promotion and immutable event logging, plus server-side role-scoped queue search, filters, sorting, and pagination. No migration or dependency was needed. Session 4/5 features and Git operations were left out of scope.
+
+### Actual follow-up prompt — assignee filter correction
+
+> We need to fix one functional issue found during the Session 3 review.
+>
+> ## Problem
+>
+> The assignee filter in `tickets/forms.py` currently lists only active agents.
+>
+> However:
+>
+> - Session 1 ticket creation allows supervisors to assign tickets to any active user, including supervisors.
+> - Existing tickets may remain assigned to users who later become inactive.
+>
+> ## Required changes
+>
+> 1. Include all active staff members (agents and supervisors) in the assignee filter.
+> 2. Also include inactive users who currently have at least one assigned ticket.
+> 3. Do not include inactive users who have no assigned tickets.
+> 4. Preserve the existing unassigned-ticket filtering behavior, if supported.
+> 5. Keep filtering server-side and database-backed.
+> 6. Do not change ticket creation, reassignment, collaborator management or role permissions.
+> 7. Do not change the base `visible_tickets(request.user)` scope.
+>
+> ## Tests to add
+>
+> - A supervisor can filter tickets assigned to another supervisor.
+> - A supervisor can filter tickets assigned to an inactive user.
+> - Active agents remain available in the filter.
+> - Inactive users without assigned tickets are not unnecessarily listed.
+> - An agent cannot discover another agent's tickets by using an assignee filter.
+> - Existing unassigned filtering continues to work, if supported.
+>
+> ## Constraints
+>
+> - Fix only this issue.
+> - Do not implement Session 4 or Session 5.
+> - Do not introduce dependencies.
+> - Do not create a migration unless genuinely necessary.
+> - Do not commit, push, pull or modify Git history.
+>
+> ## Verification
+>
+> Run the full Django test suite against PostgreSQL, followed by:
+>
+> - `python manage.py check`
+> - `python manage.py makemigrations --check --dry-run`
+> - `git diff --check`
+>
+> Report the changed files, test results and any remaining concerns. Stop and wait for review.

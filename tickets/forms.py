@@ -1,4 +1,5 @@
 from django import forms
+from django.db.models import Q
 
 from accounts.models import User
 from tickets.models import Reply, Ticket
@@ -125,3 +126,86 @@ class TicketTransitionForm(forms.Form):
         choices=Ticket.Status.choices,
         widget=forms.Select(attrs={"class": "form-select w-auto"}),
     )
+
+
+class TicketCollaboratorForm(forms.Form):
+    collaborator = ActiveUserChoiceField(
+        queryset=User.objects.none(),
+        label="Agent",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["collaborator"].queryset = User.objects.filter(
+            role=User.Role.AGENT,
+            is_active=True,
+        ).order_by("full_name", "email")
+
+
+class TicketReassignForm(forms.Form):
+    assignee = ActiveUserChoiceField(
+        queryset=User.objects.none(),
+        label="Assign to",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["assignee"].queryset = User.objects.filter(
+            role=User.Role.AGENT,
+            is_active=True,
+        ).order_by("full_name", "email")
+
+
+class TicketQueueFilterForm(forms.Form):
+    SORT_CHOICES = (
+        ("updated", "Recently updated"),
+        ("updated_asc", "Least recently updated"),
+        ("created", "Newest first"),
+        ("created_asc", "Oldest first"),
+        ("priority", "Priority: urgent to low"),
+        ("priority_asc", "Priority: low to urgent"),
+        ("status", "Status: new to closed"),
+        ("status_desc", "Status: closed to new"),
+    )
+
+    q = forms.CharField(
+        required=False,
+        max_length=200,
+        label="Search",
+        widget=forms.TextInput(attrs={"class": "form-control", "placeholder": "Subject, description or requester"}),
+    )
+    status = forms.ChoiceField(
+        required=False,
+        choices=(("", "All statuses"), *Ticket.Status.choices),
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    priority = forms.ChoiceField(
+        required=False,
+        choices=(("", "All priorities"), *Ticket.Priority.choices),
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    category = forms.ChoiceField(
+        required=False,
+        choices=(("", "All categories"), *Ticket.Category.choices),
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    assignee = ActiveUserChoiceField(
+        required=False,
+        queryset=User.objects.none(),
+        empty_label="All assignees",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    sort = forms.ChoiceField(
+        required=False,
+        choices=SORT_CHOICES,
+        initial="updated",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["assignee"].queryset = User.objects.filter(
+            Q(is_active=True) | Q(assigned_tickets__isnull=False)
+        ).distinct().order_by("full_name", "email")

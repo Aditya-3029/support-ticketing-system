@@ -6,14 +6,29 @@
     <h1 class="h3 mb-1">Tickets</h1>
     <p class="text-secondary mb-0">
       {% if user.role == "supervisor" %}
-        Every ticket that is not archived. {{ ticket_count }} shown.
+        Every ticket that is not archived. {{ ticket_count }} matches.
       {% else %}
-        Tickets where you are the assignee or a collaborator. {{ ticket_count }} shown.
+        Tickets where you are the assignee or a collaborator. {{ ticket_count }} matches.
       {% endif %}
     </p>
   </div>
   <a class="btn btn-primary" href="{% url 'ticket-create' %}">New ticket</a>
 </div>
+<form method="get" class="card card-body mb-3">
+  <div class="row g-3 align-items-end">
+    {% for field in filter_form %}
+      <div class="col-md-{% if field.name == 'q' %}4{% else %}2{% endif %}">
+        <label class="form-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+        {{ field }}
+        {% if field.errors %}<div class="text-danger small">{{ field.errors }}</div>{% endif %}
+      </div>
+    {% endfor %}
+    <div class="col-md-2 d-flex gap-2">
+      <button class="btn btn-primary" type="submit">Apply</button>
+      <a class="btn btn-outline-secondary" href="{% url 'ticket-list' %}">Clear</a>
+    </div>
+  </div>
+</form>
 <div class="card">
   <div class="table-responsive">
     <table class="table table-hover mb-0">
@@ -41,11 +56,20 @@
           </tr>
         {% empty %}
           <tr>
-            <td colspan="7" class="text-secondary">No tickets in this queue.</td>
+            <td colspan="7" class="text-secondary">No tickets match these filters.</td>
           </tr>
         {% endfor %}
       </tbody>
     </table>
   </div>
 </div>
+{% if page_obj.paginator.num_pages > 1 %}
+<nav class="d-flex justify-content-between align-items-center mt-3" aria-label="Ticket pages">
+  <span class="text-secondary">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+  <div class="d-flex gap-2">
+    {% if page_obj.has_previous %}<a class="btn btn-outline-secondary" href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.previous_page_number }}">Previous</a>{% endif %}
+    {% if page_obj.has_next %}<a class="btn btn-outline-secondary" href="?{% if pagination_query %}{{ pagination_query }}&amp;{% endif %}page={{ page_obj.next_page_number }}">Next</a>{% endif %}
+  </div>
+</nav>
+{% endif %}
 {% endblock %}

@@ -63,4 +63,4 @@ Django also creates the standard auth, content-type, migration, and session tabl
 
 ## Scope boundary
 
-Session 2 does not implement collaborator management, reassignment UI, alerts, dashboard analytics, search, bulk operations, or CSV export. The event schema supports reassignment records for the later reassignment workflow.
+Session 3 uses the existing collaborator junction and reassignment event fields; no schema migration was required. Collaborator membership changes are not separate timeline events in this session. Session 4/5 alerts, dashboard analytics, bulk operations, and CSV export remain unimplemented.
