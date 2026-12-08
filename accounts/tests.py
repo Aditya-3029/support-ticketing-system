@@ -24,7 +24,7 @@ class LoginTests(TestCase):
             reverse("login"),
             {"username": "agent@example.com", "password": "test-pass-123"},
         )
-        self.assertRedirects(response, reverse("ticket-list"))
+        self.assertRedirects(response, reverse("dashboard"))
         self.assertTrue(get_user(self.client).is_authenticated)
 
     def test_login_matches_email_case_insensitively(self):
@@ -32,7 +32,7 @@ class LoginTests(TestCase):
             reverse("login"),
             {"username": "Agent@Example.com", "password": "test-pass-123"},
         )
-        self.assertRedirects(response, reverse("ticket-list"))
+        self.assertRedirects(response, reverse("dashboard"))
 
     def test_wrong_password_does_not_start_a_session(self):
         response = self.client.post(

@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h1 class="h3 mb-3">Support dashboard</h1>
+<div class="row g-3 mb-4">
+  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Open tickets</div><div class="display-6">{{ open_count }}</div><div class="small text-secondary">New and Open</div></div></div></div>
+  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Pending on customer</div><div class="display-6">{{ pending_count }}</div></div></div></div>
+  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Resolved this week</div><div class="display-6">{{ resolved_this_week }}</div><div class="small text-secondary">Distinct tickets moved to Resolved</div></div></div></div>
+  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Currently breached</div><div class="display-6 text-danger">{{ breach_count }}</div><div class="small text-secondary">New/Open; includes acknowledged tickets</div></div></div></div>
+</div>
+<div class="row g-4">
+  <div class="col-lg-6">
+    <section class="card h-100">
+      <div class="card-body">
+        <h2 class="h5">Tickets by status</h2>
+        <div class="table-responsive"><table class="table table-sm mb-0"><thead><tr><th>Status</th><th class="text-end">Tickets</th></tr></thead><tbody>
+          {% for row in status_counts %}<tr><td>{{ row.label }}</td><td class="text-end">{{ row.total }}</td></tr>{% endfor %}
+        </tbody></table></div>
+      </div>
+    </section>
+  </div>
+  <div class="col-lg-6">
+    <section class="card h-100">
+      <div class="card-body">
+        <h2 class="h5">Current workload</h2>
+        <p class="small text-secondary">Non-archived New, Open, and Pending tickets by primary assignee.</p>
+        <div class="table-responsive"><table class="table table-sm mb-0"><thead><tr><th>Agent</th><th class="text-end">Tickets</th></tr></thead><tbody>
+          {% for row in workload %}<tr><td>{{ row.name }}</td><td class="text-end">{{ row.total }}</td></tr>{% empty %}<tr><td colspan="2" class="text-secondary">No active workload.</td></tr>{% endfor %}
+        </tbody></table></div>
+      </div>
+    </section>
+  </div>
+  <div class="col-12">
+    <section class="card">
+      <div class="card-body">
+        <h2 class="h5">Tickets resolved per UTC week</h2>
+        <p class="small text-secondary">Distinct tickets transitioned to Resolved per Monday-to-Monday week; includes the current partial week.</p>
+        <canvas id="resolution-chart" role="img" aria-label="Tickets resolved per week over the last eight UTC weeks"></canvas>
+      </div>
+    </section>
+  </div>
+</div>
+{{ chart_payload|json_script:"resolution-chart-data" }}
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script>
+  const chartData = JSON.parse(document.getElementById("resolution-chart-data").textContent);
+  new Chart(document.getElementById("resolution-chart"), {
+    type: "bar",
+    data: {
+      labels: chartData.labels,
+      datasets: [{ label: "Tickets resolved", data: chartData.values, backgroundColor: "#0d6efd" }]
+    },
+    options: {
+      responsive: true,
+      scales: { y: { beginAtZero: true, ticks: { precision: 0 } } },
+      plugins: { legend: { display: false } }
+    }
+  });
+</script>
+{% endblock %}

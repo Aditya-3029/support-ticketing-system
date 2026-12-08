@@ -57,3 +57,12 @@ No implementation decision has been reversed in Session 1. The README requires d
 - Queue query parameters are GET-based. `visible_tickets()` is the base queryset; supported search fields and filters only narrow it. Sort values are allow-listed, with priority descending as urgent/high/normal/low, and stable primary-key tie-breaking.
 - Page size is fixed at 25. Pagination is server-side and preserves search/filter/sort parameters.
 - Existing models and event fields met the requirements; no migration or dependency was needed.
+
+## Session 4 approved implementation decisions
+
+- SLA alerts are derived on request from the current ticket cache and cycle. PostgreSQL computes elapsed time for query filtering; no alert rows, worker, scheduler, Celery, or Redis are introduced.
+- Breach means elapsed >= target and takes precedence; warning means positive remaining time <= 3,600 seconds. Active alerts include only non-archived New/Open tickets with an active cycle. Pending is excluded, and elapsed time remains banked while paused.
+- A one-to-one `SlaAcknowledgement` row records actor and timestamp for one cycle. Supervisors may acknowledge any visible alert; agents may acknowledge alerts for assigned or collaborating tickets. Acknowledgement hides the alert and badge entry, but never affects breach counts.
+- The dashboard is available to both roles and uses the existing role scope. Current status, workload, headline, and breach metrics exclude archived tickets. Open is New + Open; workload is New/Open/Pending and includes Unassigned.
+- Resolved this week counts distinct non-archived tickets with a transition into Resolved in the current Monday-to-Monday UTC week, even if now Closed. The eight-week chart counts distinct tickets per UTC week with a transition into Resolved, includes zero-value weeks, and can include archived tickets still visible under the viewer's assignment/collaboration scope.
+- Chart.js is loaded from the CDN in the dashboard template; no package dependency was added. Session 5 bulk actions and CSV remain out of scope.

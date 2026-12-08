@@ -4,8 +4,11 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404
 from django.core.paginator import Paginator
 from django.shortcuts import get_object_or_404, redirect, render
+from django.utils import timezone
+from django.views.decorators.http import require_POST
 
 from accounts.models import User
+from tickets.dashboard import dashboard_data
 from tickets.forms import (
     TicketCollaboratorForm,
     TicketCreateForm,
@@ -21,6 +24,7 @@ from tickets.models import Reply, Ticket
 from tickets.permissions import can_act_on_ticket, can_view_ticket, visible_tickets
 from tickets.queries import filter_ticket_queue
 from tickets.services import (
+    acknowledge_sla_alert,
     add_collaborator,
     add_reply,
     archive_ticket,
@@ -31,9 +35,55 @@ from tickets.services import (
     restore_ticket,
     transition_ticket,
 )
+from tickets.sla_alerts import active_alerts, duration_label
 
 
 PAGE_SIZE = 25
+
+
+@login_required
+def dashboard(request):
+    data = dashboard_data(request.user, timezone.now())
+    return render(
+        request,
+        "tickets/dashboard.html",
+        {
+            **data,
+            "chart_payload": {"labels": data["chart_labels"], "values": data["chart_values"]},
+        },
+    )
+
+
+@login_required
+def sla_alert_list(request):
+    now = timezone.now()
+    alerts = []
+    for ticket in active_alerts(request.user, now):
+        breached = ticket.alert_state == "breached"
+        duration = (
+            ticket.current_sla_elapsed - ticket.sla_target_seconds
+            if breached
+            else ticket.current_sla_remaining
+        )
+        alerts.append({
+            "ticket": ticket,
+            "state": ticket.alert_state,
+            "duration_label": duration_label(duration),
+            "duration_caption": "Overdue by" if breached else "Time remaining",
+        })
+    return render(request, "tickets/alerts.html", {"alerts": alerts})
+
+
+@login_required
+@require_POST
+def sla_alert_acknowledge(request, ticket_id):
+    try:
+        acknowledge_sla_alert(actor=request.user, ticket_id=ticket_id)
+    except ValidationError as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "SLA alert acknowledged for this cycle.")
+    return redirect("sla-alert-list")
 
 
 @login_required

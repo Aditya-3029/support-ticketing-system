@@ -16,8 +16,16 @@ from tickets.lifecycle import (
     reactivate_cycle,
     resume_clock,
 )
-from tickets.models import Reply, SlaCycle, Ticket, TicketCollaborator, TicketEvent
+from tickets.models import (
+    Reply,
+    SlaAcknowledgement,
+    SlaCycle,
+    Ticket,
+    TicketCollaborator,
+    TicketEvent,
+)
 from tickets.permissions import can_act_on_ticket
+from tickets.sla_alerts import alert_state, elapsed_seconds
 
 
 EDITABLE_FIELDS = (
@@ -311,6 +319,32 @@ def reassign_ticket(*, actor, ticket_id, new_assignee_id):
             new_assignee=new_assignee,
         )
     return ticket
+
+
+def acknowledge_sla_alert(*, actor, ticket_id):
+    """Acknowledge the current qualifying alert once for its SLA cycle."""
+
+    with transaction.atomic():
+        ticket, cycle = _lock_action_ticket(actor, ticket_id)
+        if cycle is None:
+            raise ValidationError("This ticket has no SLA cycle to acknowledge.")
+
+        existing = SlaAcknowledgement.objects.filter(cycle=cycle).first()
+        if existing is not None:
+            return existing
+
+        if (
+            ticket.archived_at is not None
+            or ticket.status not in {Ticket.Status.NEW, Ticket.Status.OPEN}
+            or cycle.ended_at is not None
+        ):
+            raise ValidationError("This ticket has no active SLA alert.")
+
+        now = timezone.now()
+        if alert_state(elapsed_seconds(ticket, now), ticket.sla_target_seconds) is None:
+            raise ValidationError("This ticket has no active SLA alert.")
+
+        return SlaAcknowledgement.objects.create(cycle=cycle, acknowledged_by=actor)
 
 
 def _require_supervisor(actor):

@@ -255,3 +255,79 @@ Implemented supervisor-only collaborator controls, transactional reassignment wi
 > - `git diff --check`
 >
 > Report the changed files, test results and any remaining concerns. Stop and wait for review.
+
+## Session 4 — SLA alerts and dashboard
+
+### Actual user implementation prompt
+
+> ## Session 4 — Implementation Approval: SLA Alerts & Dashboard
+>
+> The revised Session 4 plan is approved. Implement it now, following the confirmed plan and these requirements exactly.
+>
+> ### 1. SLA alerts
+>
+> - Evaluate alerts at request time; do not add background workers, Celery, Redis, or scheduled jobs.
+> - Use the existing SLA cycle/cache and lifecycle logic. Do not duplicate or rewrite it unnecessarily.
+> - Warning qualifies when remaining time is positive and <= 60 minutes.
+> - Breach qualifies when elapsed time is >= target; breach takes precedence over warning.
+> - Exclude Pending and archived tickets from active alerts.
+> - Preserve elapsed time when a ticket resumes. It may immediately qualify as breached.
+> - Acknowledgement is once per SLA cycle. Acknowledged alerts disappear from the alert list and navigation badge.
+> - Acknowledgement must not reduce the dashboard breach count.
+> - Supervisors can acknowledge any visible alert. Agents can acknowledge alerts on tickets they can access as primary assignee or collaborator.
+> - A legal Closed → Open reopen creates a new cycle and allows a new acknowledgement.
+>
+> ### 2. Dashboard
+>
+> - Keep data role-scoped: supervisors see all relevant non-archived tickets; agents see tickets assigned to them or shared with them.
+> - Open headline = New + Open.
+> - Show Pending separately.
+> - Breach headline = non-archived New/Open tickets with an active cycle and elapsed >= target, regardless of acknowledgement.
+> - Status breakdown includes all five statuses, excluding archived tickets.
+> - Agent workload includes non-archived New/Open/Pending tickets, grouped by primary assignee, including Unassigned.
+> - Resolved this week counts tickets with a transition into Resolved during the current UTC week, even if they are now Closed.
+> - Use Chart.js for the eight-week chart. Count distinct tickets transitioned into Resolved in each of the last eight Monday-to-Monday UTC weeks, including zero-value weeks.
+>
+> ### 3. Implementation constraints
+>
+> - Preserve all existing Session 1–3 functionality and permission boundaries.
+> - Reuse existing models, services, query helpers, and UI patterns where appropriate.
+> - Use database-side aggregation for dashboard data where practical.
+> - Use timezone-aware UTC calculations and deterministic tests with a mocked clock.
+> - Add only the migration(s) genuinely required for acknowledgement storage.
+> - Keep the implementation simple and consistent with the existing Django architecture.
+>
+> ### 4. Tests and documentation
+>
+> Add tests covering:
+>
+> - Warning and breach thresholds, including exact boundaries.
+> - Breach precedence over warning.
+> - Pending and archived exclusion; immediate qualification after resume.
+> - Acknowledgement permissions for supervisors, assignees, and collaborators.
+> - Acknowledgement hidden from alerts/badge but not breach headline.
+> - A new cycle after legal Closed → Open reopening.
+> - Dashboard role scoping, all five statuses, unassigned workload, resolved-this-week semantics, and eight UTC weeks including zero-value weeks.
+>
+> Update the relevant documentation: architecture, schema, plan, decisions, and AI prompt history.
+>
+> ### 5. Verification and reporting
+>
+> Run:
+>
+> - Full Django test suite against PostgreSQL.
+> - `manage.py check`.
+> - `makemigrations --check --dry-run`.
+> - `git diff --check`.
+>
+> Report the migration, files changed, test results, and any known limitations. Do not weaken or delete existing tests to make the suite pass.
+>
+> **Important Git instruction:** Do not commit, push, pull, amend, or modify Git history. Leave all Session 4 changes uncommitted for review.
+>
+> Do not start Session 5 or add unrelated features.
+
+### Work performed
+
+Added `SlaAcknowledgement` with a one-to-one cycle constraint in migration `tickets.0004_slaacknowledgement`. Request-time PostgreSQL annotations compute active warning/breach state; the alert page, acknowledgement POST, and navigation badge use the existing ticket scope. The dashboard aggregates role-scoped headline/status/workload data in PostgreSQL and groups immutable resolution events into eight UTC weeks rendered with Chart.js. Pending and archived tickets are excluded from active alerts; archived historical resolution events can remain in the chart for tickets in the viewer's assignment/collaboration scope. No worker or new Python dependency was added.
+
+Verification: full PostgreSQL suite passed (84 tests); `manage.py check` passed; `makemigrations --check --dry-run` reported no changes; `git diff --check` passed. Session 4 remains uncommitted and Session 5 has not started.

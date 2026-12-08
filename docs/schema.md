@@ -1,6 +1,6 @@
 # Database schema
 
-The application uses PostgreSQL. Django's `BigAutoField` is the primary key unless noted. Timestamps are timezone-aware and stored in UTC. Migrations `tickets/0002` and `tickets/0003` add reply/history data and database immutability triggers.
+The application uses PostgreSQL. Django's `BigAutoField` is the primary key unless noted. Timestamps are timezone-aware and stored in UTC. Migrations `tickets/0002` and `tickets/0003` add reply/history data and database immutability triggers; `tickets/0004` adds per-cycle SLA acknowledgements.
 
 ## Application tables
 
@@ -33,6 +33,12 @@ The application uses PostgreSQL. Django's `BigAutoField` is the primary key unle
 - `id` primary key; `ticket_id` FK; `cycle_number`; `started_at`; nullable `ended_at`; `target_seconds`; nullable `final_elapsed_seconds`.
 - Unique (`ticket_id`, `cycle_number`). One ticket has many SLA cycles. The ticket's current-cycle FK points to the active or most recent cycle.
 
+### `tickets_slaacknowledgement`
+
+- `id` bigint primary key; `cycle_id` unique FK to `tickets_slacycle`; `acknowledged_by_id` FK to `accounts_user` (`PROTECT`); `acknowledged_at` timestamp with timezone, set on insert.
+- The one-to-one cycle constraint permits at most one acknowledgement per SLA cycle. A Resolved→Open transition keeps the cycle and its acknowledgement; a legal Closed→Open creates a new cycle and a new acknowledgement opportunity.
+- Acknowledgements do not change SLA elapsed time or breach calculations. Alert rows are derived at request time and are not persisted.
+
 ### `tickets_reply`
 
 - `id` primary key; `ticket_id` FK; `author_id` FK to staff; `body` text; `visibility` (`internal` or `customer_visible`); `from_customer` boolean; `created_at` timestamp.
@@ -53,14 +59,15 @@ The application uses PostgreSQL. Django's `BigAutoField` is the primary key unle
 - User 1-to-many Tickets as creator and (optionally) assignee.
 - Ticket many-to-many Users as collaborators through `tickets_ticketcollaborator`.
 - Ticket 1-to-many Replies, Events, and SLA cycles.
+- SLA cycle 1-to-0/1 acknowledgement; user 1-to-many SLA acknowledgements as actor.
 - User 1-to-many Replies and Events as author/actor.
 - Reply 1-to-0/1 TicketEvent through the event's unique reply FK.
 - Ticket 0/1-to-1 current SLA cycle through its nullable current-cycle FK, and 1-to-many historical cycles.
 
 ## Framework tables and enforcement
 
-Django also creates the standard auth, content-type, migration, and session tables. PostgreSQL enforces foreign keys, case-insensitive email uniqueness, allowed-value checks, collaborator/cycle uniqueness, and immutable reply/event triggers. Forms and service methods enforce trimmed input, actor scope, and transition rules. Mutating services use `transaction.atomic()` and lock the ticket row; ticket state, SLA changes, replies, and related events commit together.
+Django also creates the standard auth, content-type, migration, and session tables. PostgreSQL enforces foreign keys, case-insensitive email uniqueness, allowed-value checks, collaborator/cycle/acknowledgement uniqueness, and immutable reply/event triggers. Forms and service methods enforce trimmed input, actor scope, and transition rules. Mutating services use `transaction.atomic()` and lock the ticket and current SLA cycle when acknowledging; ticket state, SLA changes, replies, and related events commit together.
 
 ## Scope boundary
 
-Session 3 uses the existing collaborator junction and reassignment event fields; no schema migration was required. Collaborator membership changes are not separate timeline events in this session. Session 4/5 alerts, dashboard analytics, bulk operations, and CSV export remain unimplemented.
+Session 3 uses the existing collaborator junction and reassignment event fields; no schema migration was required. Session 4 adds `tickets_slaacknowledgement`; alert data is derived at request time. Collaborator membership changes are not separate timeline events. Session 5 bulk operations and CSV export remain unimplemented.

@@ -12,7 +12,9 @@
       <a class="navbar-brand" href="{% url 'home' %}">Support queue</a>
       {% if user.is_authenticated %}
         <div class="navbar-nav me-auto">
+          <a class="nav-link" href="{% url 'dashboard' %}">Dashboard</a>
           <a class="nav-link" href="{% url 'ticket-list' %}">Tickets</a>
+          <a class="nav-link" href="{% url 'sla-alert-list' %}">SLA alerts{% if sla_alert_count %} <span class="badge text-bg-danger">{{ sla_alert_count }}</span>{% endif %}</a>
           <a class="nav-link" href="{% url 'ticket-create' %}">New ticket</a>
         </div>
         <div class="d-flex align-items-center gap-3">

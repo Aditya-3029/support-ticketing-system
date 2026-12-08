@@ -11,6 +11,8 @@ flowchart TD
     Auth[Session authentication and role checks]
     Services[Transactional ticket services]
     Lifecycle[State machine and SLA clock helpers]
+    Alerts[Request-time SLA alert evaluation]
+    Dashboard[Role-scoped dashboard aggregates]
     History[Append-only event and timeline helpers]
     DB[(PostgreSQL)]
     Triggers[Reply and event immutability triggers]
@@ -24,8 +26,13 @@ flowchart TD
     Views -->|scoped reads| DB
     DB --> Triggers
     Triggers -->|reject UPDATE or DELETE| DB
-    DB -->|ticket, replies, events, SLA cycles| Views
+    DB -->|ticket, replies, events, SLA cycles, acknowledgements| Views
     Views -->|render unified timeline| Browser
+    Views --> Alerts
+    Views --> Dashboard
+    Alerts -->|annotated elapsed-time query| DB
+    Dashboard -->|SQL aggregates and weekly event groups| DB
+    Views -->|transactional acknowledgement| Services
 ```
 
 ## Request and authorization flow
@@ -44,6 +51,20 @@ The response clock runs in New/Open. Moving to Pending banks seconds and pauses.
 
 Priority edits change the ticket's target and the target on an active cycle without resetting elapsed time. Completed SLA cycles retain their historical target.
 
+## SLA alerts and acknowledgement
+
+Alerts are calculated on each request from the current ticket SLA cache and active cycle; there are no workers or stored alert rows. PostgreSQL annotates elapsed seconds for running clocks, while paused clocks use the stored elapsed value. A breach is elapsed >= target and takes precedence over a warning; a warning requires positive remaining time <= 60 minutes. Only non-archived New/Open tickets with an active cycle qualify. Pending tickets are excluded even if their accumulated time would otherwise qualify; resuming the same cycle retains elapsed time and may make the alert appear immediately.
+
+`SlaAcknowledgement` is a one-to-one row for an SLA cycle, so repeated submissions cannot create multiple acknowledgement records for that cycle. Resolved→Open reuses the cycle and its acknowledgement; a legal Closed→Open creates a new cycle and can be acknowledged independently. Acknowledged alerts are omitted from the alert list and navigation badge but remain included in the dashboard breach count.
+
+The alert list and acknowledgement service use the ticket visibility rules: supervisors can acknowledge any visible alert, and agents can acknowledge assigned or collaborating tickets. The acknowledgement POST rechecks access, locks the ticket and cycle, and revalidates current alert eligibility before writing.
+
+## Dashboard
+
+The dashboard is available to both roles. Supervisors see global non-archived aggregates; agents see aggregates over their assigned-or-collaborating non-archived tickets. New and Open contribute to the open headline; Pending is separate. Status breakdown includes all five statuses. Agent workload groups non-archived New/Open/Pending tickets by primary assignee and includes Unassigned. The breach headline counts non-archived New/Open tickets with an active cycle and elapsed >= target, regardless of acknowledgement.
+
+Resolved this week counts distinct non-archived tickets with a status transition into Resolved during the current Monday-to-Monday UTC week, including tickets now Closed. The eight-week Chart.js series counts distinct tickets with a Resolved transition per UTC week, including zero-value weeks; one ticket can count again in a later week if resolved again after reopening. Historical chart data includes archived tickets that remain in the viewer's ticket scope. Dashboard values are grouped and counted in PostgreSQL; weekly buckets are completed with zeroes in the view layer.
+
 ## History and immutability
 
 `TicketEvent` stores status transitions, field edits, replies, archive/restore, and reassignment. Reply events link to one reply. Each event stores its actor and timestamp. The detail page renders the event stream chronologically. PostgreSQL triggers reject every row-level UPDATE or DELETE on `tickets_reply` and `tickets_ticketevent`; the admin registrations are read-only too.
@@ -60,4 +81,4 @@ The queue query begins with `visible_tickets(user)` and then applies validated G
 
 Local settings load PostgreSQL credentials and Django settings from environment variables (locally through ignored `.env`). `render.yaml` prepares a Render/Gunicorn service; Supabase PostgreSQL and Render have not been provisioned from the workspace. Bootstrap remains CDN-loaded.
 
-Sessions 1–3 cover the foundation, lifecycle/history, collaborator and reassignment controls, and server-side queue search/filter/sort/pagination. SLA alerts/dashboard, bulk actions, CSV, and final deployment remain later sessions. There is no customer login, email delivery, or public reply portal in this scope.
+Sessions 1–4 cover the foundation, lifecycle/history, collaborator and reassignment controls, server-side queue search/filter/sort/pagination, SLA alerts, and dashboard. Bulk actions, CSV, and final deployment remain for Session 5. There is no customer login, email delivery, or public reply portal in this scope.

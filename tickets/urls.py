@@ -3,6 +3,9 @@ from django.urls import path
 from tickets import views
 
 urlpatterns = [
+    path("dashboard/", views.dashboard, name="dashboard"),
+    path("alerts/", views.sla_alert_list, name="sla-alert-list"),
+    path("<int:ticket_id>/sla/acknowledge/", views.sla_alert_acknowledge, name="sla-alert-acknowledge"),
     path("", views.ticket_list, name="ticket-list"),
     path("new/", views.ticket_create, name="ticket-create"),
     path("<int:ticket_id>/", views.ticket_detail, name="ticket-detail"),

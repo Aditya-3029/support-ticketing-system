@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}SLA alerts{% endblock %}
+{% block content %}
+<div class="mb-3">
+  <h1 class="h3 mb-1">SLA alerts</h1>
+  <p class="text-secondary mb-0">Warnings and breaches for visible New and Open tickets. Pending and archived tickets are excluded.</p>
+</div>
+<div class="card">
+  <div class="table-responsive">
+    <table class="table table-hover mb-0 align-middle">
+      <thead><tr><th>Alert</th><th>Ticket</th><th>Priority</th><th>Status</th><th>Response time</th><th>SLA cycle</th><th></th></tr></thead>
+      <tbody>
+        {% for item in alerts %}
+          <tr>
+            <td>{% if item.state == "breached" %}<span class="badge text-bg-danger">Breached</span>{% else %}<span class="badge text-bg-warning">Warning</span>{% endif %}</td>
+            <td><a href="{% url 'ticket-detail' item.ticket.pk %}">#{{ item.ticket.pk }} · {{ item.ticket.subject }}</a></td>
+            <td>{{ item.ticket.get_priority_display }}</td>
+            <td>{{ item.ticket.get_status_display }}</td>
+            <td>{{ item.duration_caption }} {{ item.duration_label }}</td>
+            <td>{{ item.ticket.sla_cycle.cycle_number }}</td>
+            <td>
+              <form method="post" action="{% url 'sla-alert-acknowledge' item.ticket.pk %}">
+                {% csrf_token %}
+                <button class="btn btn-sm btn-outline-primary" type="submit">Acknowledge</button>
+              </form>
+            </td>
+          </tr>
+        {% empty %}
+          <tr><td colspan="7" class="text-secondary">There are no unacknowledged SLA alerts for tickets you can access.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endblock %}

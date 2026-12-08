@@ -143,6 +143,23 @@ class SlaCycle(models.Model):
         return f"Ticket {self.ticket_id} cycle {self.cycle_number}"
 
 
+class SlaAcknowledgement(models.Model):
+    cycle = models.OneToOneField(
+        SlaCycle,
+        on_delete=models.CASCADE,
+        related_name="acknowledgement",
+    )
+    acknowledged_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="sla_acknowledgements",
+    )
+    acknowledged_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Acknowledgement for {self.cycle}"
+
+
 class Reply(models.Model):
     class Visibility(models.TextChoices):
         INTERNAL = "internal", "Internal note"

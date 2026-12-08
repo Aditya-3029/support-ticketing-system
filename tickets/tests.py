@@ -1,18 +1,29 @@
 from io import StringIO
-from datetime import timedelta
+from datetime import timedelta, timezone as datetime_timezone
 from unittest.mock import patch
 
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import DatabaseError, connection, transaction
 from django.core.management import call_command
+from django.http import Http404
 from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 
 from accounts.models import User
 from tickets.constants import SLA_TARGET_SECONDS
-from tickets.models import Reply, SlaCycle, Ticket, TicketCollaborator, TicketEvent
+from tickets.models import (
+    Reply,
+    SlaAcknowledgement,
+    SlaCycle,
+    Ticket,
+    TicketCollaborator,
+    TicketEvent,
+)
+from tickets.dashboard import dashboard_data
+from tickets.sla_alerts import active_alerts, alert_state, elapsed_seconds
 from tickets.services import (
+    acknowledge_sla_alert,
     add_collaborator,
     add_reply,
     archive_ticket,
@@ -711,6 +722,372 @@ class TicketQueueQueryTests(TestCase):
         second_page = self.client.get(reverse("ticket-list"), {**params, "page": "2"})
         self.assertEqual(second_page.context["page_obj"].number, 2)
         self.assertEqual(len(second_page.context["tickets"]), 5)
+
+
+class SlaAlertTests(TestCase):
+    NOW = timezone.datetime(2030, 3, 20, 12, 0, tzinfo=datetime_timezone.utc)
+
+    def setUp(self):
+        self.supervisor = _user("sla-supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.agent = _user("sla-agent@example.com", User.Role.AGENT, "Agent")
+        self.other_agent = _user("sla-other@example.com", User.Role.AGENT, "Other agent")
+
+    def _set_elapsed(self, ticket, elapsed, target=10_000, running_since=None):
+        ticket.sla_elapsed_seconds = elapsed
+        ticket.sla_target_seconds = target
+        ticket.sla_running_since = running_since
+        ticket.save(update_fields=["sla_elapsed_seconds", "sla_target_seconds", "sla_running_since", "updated_at"])
+        ticket.sla_cycle.target_seconds = target
+        ticket.sla_cycle.save(update_fields=["target_seconds"])
+
+    def _alert_ticket(self, subject="SLA", assignee=None, elapsed=10_000, target=10_000):
+        with patch("tickets.services.timezone.now", return_value=self.NOW):
+            ticket = _create(self.supervisor, subject, assignee=assignee)
+        self._set_elapsed(ticket, elapsed, target)
+        return ticket
+
+    def test_priority_specific_targets_initialize_ticket_and_cycle(self):
+        expected = {
+            Ticket.Priority.URGENT: 3_600,
+            Ticket.Priority.HIGH: 14_400,
+            Ticket.Priority.NORMAL: 28_800,
+            Ticket.Priority.LOW: 86_400,
+        }
+        fields = _fields()
+        fields.pop("priority")
+        for priority, target in expected.items():
+            with self.subTest(priority=priority):
+                ticket = create_ticket(
+                    actor=self.supervisor,
+                    priority=priority,
+                    assignee=self.agent,
+                    **fields,
+                )
+                self.assertEqual(ticket.sla_target_seconds, target)
+                self.assertEqual(ticket.sla_cycle.target_seconds, target)
+
+    def test_warning_and_breach_exact_thresholds_and_breach_precedence(self):
+        self.assertEqual(alert_state(6_399, 10_000), None)
+        self.assertEqual(alert_state(6_400, 10_000), "warning")
+        self.assertEqual(alert_state(9_999, 10_000), "warning")
+        self.assertEqual(alert_state(10_000, 10_000), "breached")
+        self.assertEqual(alert_state(10_001, 10_000), "breached")
+        self.assertEqual(alert_state(0, 3_600), "warning")
+
+        breached = self._alert_ticket("Exact breach")
+        warning = self._alert_ticket("Exact warning", elapsed=6_400)
+        outside = self._alert_ticket("Outside warning", elapsed=6_399)
+        alerts = list(active_alerts(self.supervisor, self.NOW))
+        by_ticket = {ticket.pk: ticket.alert_state for ticket in alerts}
+        self.assertEqual(by_ticket[breached.pk], "breached")
+        self.assertEqual(by_ticket[warning.pk], "warning")
+        self.assertNotIn(outside.pk, by_ticket)
+
+    def test_database_elapsed_annotation_uses_running_time_at_exact_boundary(self):
+        warning = self._alert_ticket("Running warning", elapsed=0, target=10_000)
+        warning.sla_running_since = self.NOW - timedelta(seconds=6_400)
+        warning.save(update_fields=["sla_running_since", "updated_at"])
+        breach = self._alert_ticket("Running breach", elapsed=0, target=10_000)
+        breach.sla_running_since = self.NOW - timedelta(seconds=10_000)
+        breach.save(update_fields=["sla_running_since", "updated_at"])
+        alerts = {ticket.pk: ticket.alert_state for ticket in active_alerts(self.supervisor, self.NOW)}
+        self.assertEqual(alerts[warning.pk], "warning")
+        self.assertEqual(alerts[breach.pk], "breached")
+
+    def test_future_running_marker_does_not_subtract_elapsed_seconds(self):
+        ticket = self._alert_ticket("Future clock marker", elapsed=6_400, target=10_000)
+        ticket.sla_running_since = self.NOW + timedelta(seconds=5)
+        ticket.save(update_fields=["sla_running_since", "updated_at"])
+
+        self.assertEqual(elapsed_seconds(ticket, self.NOW), 6_400)
+        alert = active_alerts(self.supervisor, self.NOW).get(pk=ticket.pk)
+        self.assertEqual(alert.current_sla_elapsed, 6_400)
+        self.assertEqual(alert.alert_state, "warning")
+
+    def test_pending_alert_is_hidden_and_reappears_immediately_when_resumed(self):
+        ticket = self._alert_ticket("Pending breach", assignee=self.agent, elapsed=10_010)
+        with patch("tickets.services.timezone.now", return_value=self.NOW):
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.PENDING)
+        self.assertFalse(active_alerts(self.agent, self.NOW).filter(pk=ticket.pk).exists())
+
+        resume_at = self.NOW + timedelta(days=2)
+        with patch("tickets.services.timezone.now", return_value=resume_at):
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.sla_elapsed_seconds, 10_010)
+        self.assertEqual(
+            active_alerts(self.agent, resume_at).get(pk=ticket.pk).alert_state,
+            "breached",
+        )
+
+    def test_archive_hides_alert_and_restore_retains_elapsed_time(self):
+        ticket = self._alert_ticket("Archived breach", assignee=self.agent, elapsed=10_010)
+        with patch("tickets.services.timezone.now", return_value=self.NOW):
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+            archive_ticket(actor=self.agent, ticket_id=ticket.pk)
+        self.assertFalse(active_alerts(self.agent, self.NOW).filter(pk=ticket.pk).exists())
+
+        restored_at = self.NOW + timedelta(days=1)
+        with patch("tickets.services.timezone.now", return_value=restored_at):
+            restore_ticket(actor=self.agent, ticket_id=ticket.pk)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.sla_elapsed_seconds, 10_010)
+        self.assertEqual(
+            active_alerts(self.agent, restored_at).get(pk=ticket.pk).alert_state,
+            "breached",
+        )
+
+    def test_supervisor_assignee_and_collaborator_can_acknowledge(self):
+        supervisor_ticket = self._alert_ticket("Supervisor can ack")
+        assigned_ticket = self._alert_ticket("Assignee can ack", assignee=self.agent)
+        shared_ticket = self._alert_ticket("Collaborator can ack", assignee=self.other_agent)
+        TicketCollaborator.objects.create(
+            ticket=shared_ticket,
+            user=self.agent,
+            added_by=self.supervisor,
+        )
+
+        supervisor_ack = acknowledge_sla_alert(actor=self.supervisor, ticket_id=supervisor_ticket.pk)
+        assignee_ack = acknowledge_sla_alert(actor=self.agent, ticket_id=assigned_ticket.pk)
+        collaborator_ack = acknowledge_sla_alert(actor=self.agent, ticket_id=shared_ticket.pk)
+        self.assertEqual(supervisor_ack.acknowledged_by, self.supervisor)
+        self.assertEqual(assignee_ack.acknowledged_by, self.agent)
+        self.assertEqual(collaborator_ack.acknowledged_by, self.agent)
+
+    def test_agent_cannot_acknowledge_ticket_outside_assigned_or_collaborator_scope(self):
+        ticket = self._alert_ticket("Not accessible", assignee=self.other_agent)
+        with self.assertRaises(Http404):
+            acknowledge_sla_alert(actor=self.agent, ticket_id=ticket.pk)
+        self.assertFalse(SlaAcknowledgement.objects.filter(cycle=ticket.sla_cycle).exists())
+
+    def test_acknowledgement_is_unique_per_cycle_and_hides_alert_and_badge_only(self):
+        ticket = self._alert_ticket("Acknowledged breach")
+        self.client.force_login(self.supervisor)
+        before_ack = self.client.get(reverse("sla-alert-list"))
+        self.assertEqual(before_ack.context["sla_alert_count"], 1)
+        first = acknowledge_sla_alert(actor=self.supervisor, ticket_id=ticket.pk)
+        second = acknowledge_sla_alert(actor=self.supervisor, ticket_id=ticket.pk)
+        self.assertEqual(first.pk, second.pk)
+        self.assertEqual(SlaAcknowledgement.objects.filter(cycle=ticket.sla_cycle).count(), 1)
+        self.assertFalse(active_alerts(self.supervisor, self.NOW).filter(pk=ticket.pk).exists())
+
+        alerts_page = self.client.get(reverse("sla-alert-list"))
+        self.assertEqual(alerts_page.context["sla_alert_count"], 0)
+        dashboard = self.client.get(reverse("dashboard"))
+        self.assertEqual(dashboard.context["breach_count"], 1)
+
+    def test_acknowledgement_route_is_post_only_and_requires_login(self):
+        ticket = self._alert_ticket("Route permission", assignee=self.other_agent)
+        url = reverse("sla-alert-acknowledge", args=[ticket.pk])
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 302)
+        self.client.force_login(self.supervisor)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 405)
+        self.client.force_login(self.agent)
+        response = self.client.post(url)
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(SlaAcknowledgement.objects.filter(cycle=ticket.sla_cycle).exists())
+
+    def test_resolved_reopen_keeps_acknowledgement_on_the_same_cycle(self):
+        ticket = self._alert_ticket("Retained acknowledgement", assignee=self.agent)
+        acknowledge_sla_alert(actor=self.agent, ticket_id=ticket.pk)
+        with patch("tickets.services.timezone.now", return_value=self.NOW):
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.RESOLVED)
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.sla_cycle.acknowledgement.acknowledged_by, self.agent)
+        self.assertFalse(active_alerts(self.agent, self.NOW).filter(pk=ticket.pk).exists())
+
+    def test_closed_reopen_creates_new_cycle_with_new_acknowledgement_eligibility(self):
+        ticket = self._alert_ticket("Fresh cycle", assignee=self.agent)
+        old_cycle = ticket.sla_cycle
+        acknowledge_sla_alert(actor=self.supervisor, ticket_id=ticket.pk)
+        with patch("tickets.services.timezone.now", return_value=self.NOW):
+            transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+            transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=Ticket.Status.RESOLVED)
+            transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=Ticket.Status.CLOSED)
+        reopen_at = self.NOW + timedelta(days=1)
+        with patch("tickets.services.timezone.now", return_value=reopen_at):
+            transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        ticket.refresh_from_db()
+        self.assertNotEqual(ticket.sla_cycle_id, old_cycle.pk)
+        self.assertFalse(SlaAcknowledgement.objects.filter(cycle=ticket.sla_cycle).exists())
+
+        self._set_elapsed(ticket, ticket.sla_target_seconds, ticket.sla_target_seconds)
+        self.assertEqual(active_alerts(self.supervisor, reopen_at).get(pk=ticket.pk).alert_state, "breached")
+        fresh_ack = acknowledge_sla_alert(actor=self.supervisor, ticket_id=ticket.pk)
+        self.assertEqual(fresh_ack.cycle_id, ticket.sla_cycle_id)
+        self.assertEqual(SlaAcknowledgement.objects.count(), 2)
+
+
+class DashboardTests(TestCase):
+    NOW = timezone.datetime(2030, 3, 20, 12, 0, tzinfo=datetime_timezone.utc)
+
+    def setUp(self):
+        self.supervisor = _user("dashboard-supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.agent = _user("dashboard-agent@example.com", User.Role.AGENT, "Agent")
+        self.other_agent = _user("dashboard-other@example.com", User.Role.AGENT, "Other agent")
+
+    def _event(self, ticket, event_at):
+        with patch("django.utils.timezone.now", return_value=event_at):
+            return TicketEvent.objects.create(
+                ticket=ticket,
+                actor=self.supervisor,
+                event_type=TicketEvent.EventType.STATUS_CHANGE,
+                old_status=Ticket.Status.OPEN,
+                new_status=Ticket.Status.RESOLVED,
+            )
+
+    def test_dashboard_scope_is_global_for_supervisors_and_assigned_or_shared_for_agents(self):
+        own = _create(self.supervisor, "Assigned", assignee=self.agent)
+        shared = _create(self.supervisor, "Shared", assignee=self.other_agent)
+        TicketCollaborator.objects.create(ticket=shared, user=self.agent, added_by=self.supervisor)
+        private = _create(self.supervisor, "Other agent only", assignee=self.other_agent)
+        week_start = self.NOW.replace(hour=0, minute=0) - timedelta(days=self.NOW.weekday())
+        for ticket in (own, shared, private):
+            self._event(ticket, week_start + timedelta(hours=1))
+
+        supervisor_data = dashboard_data(self.supervisor, self.NOW)
+        agent_data = dashboard_data(self.agent, self.NOW)
+        self.assertEqual(supervisor_data["open_count"], 3)
+        self.assertEqual(agent_data["open_count"], 2)
+        self.assertEqual(sum(row["total"] for row in agent_data["status_counts"]), 2)
+        self.assertEqual(
+            {row["assignee_id"] for row in agent_data["workload"]},
+            {None, self.agent.pk, self.other_agent.pk},
+        )
+        self.assertEqual(
+            next(row["total"] for row in supervisor_data["workload"] if row["name"] == "Unassigned"),
+            0,
+        )
+        self.assertEqual(supervisor_data["chart_values"][-1], 3)
+        self.assertEqual(agent_data["chart_values"][-1], 2)
+
+    def test_status_breakdown_includes_all_five_statuses_and_excludes_archived(self):
+        statuses = list(Ticket.Status.values)
+        for status in statuses:
+            ticket = _create(self.supervisor, f"Status {status}", assignee=self.agent)
+            ticket.status = status
+            ticket.save(update_fields=["status", "updated_at"])
+        archived = _create(self.supervisor, "Archived status", assignee=self.agent)
+        archived.archived_at = self.NOW
+        archived.save(update_fields=["archived_at", "updated_at"])
+
+        data = dashboard_data(self.supervisor, self.NOW)
+        self.assertEqual([row["value"] for row in data["status_counts"]], statuses)
+        self.assertTrue(all(row["total"] == 1 for row in data["status_counts"]))
+
+    def test_headlines_include_new_as_open_and_workload_has_unassigned_only_active_statuses(self):
+        expected_counts = {"open_count": 3, "pending_count": 1}
+        for status, assignee in (
+            (Ticket.Status.NEW, self.agent),
+            (Ticket.Status.OPEN, self.agent),
+            (Ticket.Status.PENDING, self.agent),
+            (Ticket.Status.NEW, None),
+            (Ticket.Status.RESOLVED, self.agent),
+            (Ticket.Status.CLOSED, self.agent),
+        ):
+            ticket = _create(self.supervisor, f"Work {status} {assignee}", assignee=assignee)
+            ticket.status = status
+            ticket.save(update_fields=["status", "updated_at"])
+        archived = _create(self.supervisor, "Archived workload", assignee=self.agent)
+        archived.status = Ticket.Status.OPEN
+        archived.archived_at = self.NOW
+        archived.save(update_fields=["status", "archived_at", "updated_at"])
+
+        data = dashboard_data(self.supervisor, self.NOW)
+        self.assertEqual((data["open_count"], data["pending_count"]), (3, 1))
+        workload = {row["name"]: row["total"] for row in data["workload"]}
+        self.assertEqual(workload, {"Agent": 3, "Unassigned": 1})
+
+    def test_breach_headline_ignores_acknowledgement_but_excludes_pending_and_archived(self):
+        breach = _create(self.supervisor, "Breach", assignee=self.agent)
+        breach.sla_elapsed_seconds = breach.sla_target_seconds
+        breach.sla_running_since = None
+        breach.save(update_fields=["sla_elapsed_seconds", "sla_running_since", "updated_at"])
+        acknowledge_sla_alert(actor=self.supervisor, ticket_id=breach.pk)
+        pending = _create(self.supervisor, "Pending breach", assignee=self.agent)
+        pending.status = Ticket.Status.PENDING
+        pending.sla_elapsed_seconds = pending.sla_target_seconds
+        pending.sla_running_since = None
+        pending.save(update_fields=["status", "sla_elapsed_seconds", "sla_running_since", "updated_at"])
+        archived = _create(self.supervisor, "Archived breach", assignee=self.agent)
+        archived.sla_elapsed_seconds = archived.sla_target_seconds
+        archived.sla_running_since = None
+        archived.archived_at = self.NOW
+        archived.save(update_fields=["sla_elapsed_seconds", "sla_running_since", "archived_at", "updated_at"])
+
+        self.assertEqual(dashboard_data(self.supervisor, self.NOW)["breach_count"], 1)
+
+    def test_resolved_this_week_counts_distinct_tickets_even_if_now_closed(self):
+        week_start = self.NOW.replace(hour=0, minute=0) - timedelta(days=self.NOW.weekday())
+        closed = _create(self.supervisor, "Resolved then closed", assignee=self.agent)
+        closed.status = Ticket.Status.CLOSED
+        closed.save(update_fields=["status", "updated_at"])
+        self._event(closed, week_start + timedelta(hours=2))
+        self._event(closed, week_start + timedelta(hours=3))
+        previous = _create(self.supervisor, "Previous week", assignee=self.agent)
+        self._event(previous, week_start - timedelta(seconds=1))
+        archived = _create(self.supervisor, "Archived this week", assignee=self.agent)
+        archived.archived_at = self.NOW
+        archived.save(update_fields=["archived_at", "updated_at"])
+        self._event(archived, week_start + timedelta(hours=4))
+        next_week = _create(self.supervisor, "Next week", assignee=self.agent)
+        self._event(next_week, week_start + timedelta(days=7))
+
+        self.assertEqual(dashboard_data(self.supervisor, self.NOW)["resolved_this_week"], 1)
+
+    def test_chart_has_eight_monday_utc_weeks_zero_values_and_distinct_tickets(self):
+        current_start = self.NOW.replace(hour=0, minute=0) - timedelta(days=self.NOW.weekday())
+        first_start = current_start - timedelta(weeks=7)
+        expected = [1, 0, 1, 0, 0, 0, 0, 1]
+        for offset in (0, 2, 7):
+            ticket = _create(self.supervisor, f"Resolved week {offset}", assignee=self.agent)
+            self._event(ticket, first_start + timedelta(weeks=offset, hours=1))
+            if offset == 2:
+                self._event(ticket, first_start + timedelta(weeks=offset, hours=2))
+        old = _create(self.supervisor, "Outside chart", assignee=self.agent)
+        self._event(old, first_start - timedelta(seconds=1))
+        archived = _create(self.supervisor, "Archived history", assignee=self.agent)
+        archived.archived_at = self.NOW
+        archived.save(update_fields=["archived_at", "updated_at"])
+        self._event(archived, first_start + timedelta(weeks=1, hours=1))
+        expected[1] = 1
+
+        data = dashboard_data(self.supervisor, self.NOW)
+        self.assertEqual(len(data["chart_labels"]), 8)
+        self.assertEqual(data["chart_values"], expected)
+        self.assertEqual(data["chart_range_start"], first_start)
+
+    def test_dashboard_views_and_chart_js_render(self):
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("dashboard"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "New and Open")
+        self.assertContains(response, "chart.umd.min.js")
+        self.assertContains(response, "resolution-chart-data")
+
+    def test_alert_list_shows_warning_and_breach_and_uses_role_scope(self):
+        visible_breach = _create(self.supervisor, "Visible breach", assignee=self.agent)
+        self._set_visible_elapsed(visible_breach, visible_breach.sla_target_seconds)
+        private = _create(self.supervisor, "Private breach", assignee=self.other_agent)
+        self._set_visible_elapsed(private, private.sla_target_seconds)
+        warning = _create(self.supervisor, "Visible warning", assignee=self.agent)
+        self._set_visible_elapsed(warning, warning.sla_target_seconds - 1)
+        self.client.force_login(self.agent)
+        response = self.client.get(reverse("sla-alert-list"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Visible breach")
+        self.assertContains(response, "Visible warning")
+        self.assertNotContains(response, "Private breach")
+
+    def _set_visible_elapsed(self, ticket, elapsed):
+        ticket.sla_elapsed_seconds = elapsed
+        ticket.sla_running_since = None
+        ticket.save(update_fields=["sla_elapsed_seconds", "sla_running_since", "updated_at"])
 def _user(email, role, full_name):
     return User.objects.create_user(
         email=email,
