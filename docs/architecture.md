@@ -1,32 +1,55 @@
 # Architecture
 
-## Session 1 implementation
+## Runtime structure
 
-The browser uses Django-rendered pages and same-origin forms. Bootstrap is loaded from its public CDN. Django handles login sessions, CSRF protection, form validation, authorization, and rendering. PostgreSQL stores application data. `DATABASE_URL`, `SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS`, and `CSRF_TRUSTED_ORIGINS` are read from the environment; local development can load them from an ignored `.env` file.
+The application is a same-origin Django site with server-rendered pages, CSRF-protected forms, Django sessions, and PostgreSQL. Views authenticate and validate input, permission helpers apply ticket scope, service functions own transactional business rules, and models/migrations define persistent state and constraints. The existing `ticket-detail` view and template remain the single ticket detail route.
 
-For deployment, `render.yaml` describes one Render web service running Gunicorn. The service connects to a separately created Supabase PostgreSQL database. Neither a Supabase project nor a Render service has been created from this workspace; the deploy config and environment-variable contract are prepared, and credentials must be entered in the provider dashboards.
+```mermaid
+flowchart TD
+    Browser[Staff browser]
+    Views[Django views and forms]
+    Auth[Session authentication and role checks]
+    Services[Transactional ticket services]
+    Lifecycle[State machine and SLA clock helpers]
+    History[Append-only event and timeline helpers]
+    DB[(PostgreSQL)]
+    Triggers[Reply and event immutability triggers]
 
-## Ticket creation request path
+    Browser -->|CSRF-protected request| Views
+    Views --> Auth
+    Views --> Services
+    Services --> Lifecycle
+    Services --> History
+    Services -->|atomic writes and row lock| DB
+    Views -->|scoped reads| DB
+    DB --> Triggers
+    Triggers -->|reject UPDATE or DELETE| DB
+    DB -->|ticket, replies, events, SLA cycles| Views
+    Views -->|render unified timeline| Browser
+```
 
-1. A signed-in user opens the ticket form. Anonymous users are redirected to the session login page.
-2. The browser posts the form with Django's CSRF token.
-3. `TicketCreateForm` validates required text, requester email, priority, category, and (for a supervisor) an active assignee.
-4. `create_ticket` applies the assignment rule on the server: an agent becomes the primary assignee even if an assignee was forged into the POST; a supervisor may leave the ticket unassigned or select an active user.
-5. Inside one transaction, the service inserts the New ticket and its initial SLA cycle. The ticket row and cycle row are linked before commit.
-6. Django redirects to the created ticket page. Queue and detail reads apply role scope in the server-side queryset/permission helper.
+## Request and authorization flow
 
-## Where things run
+1. Anonymous requests to ticket pages redirect to session login. Django's authentication backend verifies the email/password and active status; CSRF middleware protects state-changing forms. Logout is POST-only.
+2. The view loads the requested ticket. `can_view_ticket` hides unrelated tickets from agents using the same 404 response as a missing ticket. Supervisors can view every ticket; agents can view assigned or collaborating tickets. `can_act_on_ticket` currently uses the same allowed scope.
+3. Forms validate input shape. The service rechecks scope and locks the ticket with `select_for_update()`, so concurrent state changes serialize.
+4. A single `transaction.atomic()` encloses the ticket mutation, SLA cycle/cache update, reply insert, and audit event insert. Database constraints reject invalid stored values; database triggers reject reply/event updates and deletes.
+5. The detail page loads events in `created_at, pk` order and renders reply content from the linked immutable reply row. Internal notes are staff-only because this app has no customer-facing authentication or route.
 
-- **Local:** Python 3.11+ virtual environment, Django development server, and a PostgreSQL database selected by `DATABASE_URL`.
-- **Hosted (prepared, not provisioned):** Django/Gunicorn on Render; PostgreSQL on Supabase; static CSS framework assets from Bootstrap CDN.
+## Ticket lifecycle and response clock
 
-## Deliberately not implemented in Session 1
+The service transition allow-list is New→Open; Open→Pending/Resolved; Pending→Open/Resolved; Resolved→Open/Closed; and Closed→Open within the configured seven-day `TICKET_REOPEN_WINDOW`. Repeated and all unlisted transitions fail. Only supervisors may close. The reopen deadline is inclusive at the boundary.
 
-Replies, edits, status transitions, pause/resume SLA behavior, immutable event history, alert acknowledgement, dashboard analytics, bulk actions, CSV export, search/filter/sort/pagination, and a public deployment are later work or require provider credentials. No customer login or self-registration is planned. The assignment's stretch goals are excluded.
+The response clock runs in New/Open. Moving to Pending banks seconds and pauses. Resolving banks time and ends the cycle. Resolved→Open reactivates the same cycle. Closed→Open within the window starts a fresh cycle. Archiving pauses a running clock; restoring resumes it only when the ticket is New/Open and its cycle is active. A `from_customer` reply must be customer-visible; if added to a Pending ticket, the reply, automatic Pending→Open transition, SLA resume, and both history events are committed atomically.
 
-The existing scaffold includes a read-only ticket detail view; Session 1 work did not add ticket lifecycle or reply controls.
+Priority edits change the ticket's target and the target on an active cycle without resetting elapsed time. Completed SLA cycles retain their historical target.
 
-## Existing extension points for later sessions
+## History and immutability
 
-- `tickets.views.ticket_detail` and the existing `ticket-detail` URL already load the ticket, assignee, creator, and collaborator names. They call `can_view_ticket` and return the same 404 for an unrelated agent. Session 2 should extend this view and template with replies, edit/archive controls, and the timeline instead of adding a second detail route or duplicating access checks.
-- `tickets.services.create_ticket` currently inserts a New ticket and its first `SlaCycle` in one transaction. It sets `sla_cycle_number`, the priority-derived target from `tickets.constants.SLA_TARGET_SECONDS`, zero elapsed seconds, `sla_running_since`, and the `sla_cycle` link. Session 4 should build pause/resume/end/reopen handling around this active cycle and these cache fields; it should not create a second initial cycle path. Session 2 status changes will need to leave the clock fields alone until the SLA service is implemented.
+`TicketEvent` stores status transitions, field edits, replies, archive/restore, and the fields required to record reassignment. Reply events link to one reply. Each event stores its actor and timestamp. The detail page renders the event stream chronologically. PostgreSQL triggers reject every row-level UPDATE or DELETE on `tickets_reply` and `tickets_ticketevent`; the admin registrations are read-only too. The Session 3 reassignment action will use the existing event shape.
+
+## Deployment and scope
+
+Local settings load PostgreSQL credentials and Django settings from environment variables (locally through ignored `.env`). `render.yaml` prepares a Render/Gunicorn service; Supabase PostgreSQL and Render have not been provisioned from the workspace. Bootstrap remains CDN-loaded.
+
+Session 2 adds detail editing, replies, lifecycle operations, SLA pause/resume, and immutable history. Search/filter/sort/pagination, collaborator changes and reassignment, alerts/dashboard, bulk actions, and CSV remain later sessions. There is no customer login, email delivery, or public reply portal in this scope.

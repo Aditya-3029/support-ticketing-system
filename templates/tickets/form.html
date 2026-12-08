@@ -1,9 +1,9 @@
 {% extends "base.html" %}
-{% block title %}New ticket{% endblock %}
+{% block title %}{% if editing %}Edit ticket #{{ ticket.pk }}{% else %}New ticket{% endif %}{% endblock %}
 {% block content %}
 <div class="row justify-content-center">
   <div class="col-lg-8">
-    <h1 class="h3 mb-3">New ticket</h1>
+    <h1 class="h3 mb-3">{% if editing %}Edit ticket #{{ ticket.pk }}{% else %}New ticket{% endif %}</h1>
     <form method="post" class="card card-body" novalidate>
       {% csrf_token %}
       {% for field in form %}
@@ -12,9 +12,9 @@
           {{ field.errors }}
           {% if field.name == "description" %}
             <textarea class="form-control" name="{{ field.name }}" id="{{ field.id_for_label }}" rows="6" required>{{ field.value|default:'' }}</textarea>
-          {% elif field.name == "priority" or field.name == "category" or field.name == "assignee" %}
+          {% elif field.field.choices %}
             <select class="form-select" name="{{ field.name }}" id="{{ field.id_for_label }}" {% if field.field.required %}required{% endif %}>
-              {% if field.name == "assignee" %}
+              {% if field.name == "assignee" and not editing %}
                 <option value="">Unassigned</option>
               {% endif %}
               {% for value, label in field.field.choices %}
@@ -38,7 +38,7 @@
         </div>
       {% endfor %}
       <div>
-        <button class="btn btn-primary" type="submit">Create ticket</button>
+        <button class="btn btn-primary" type="submit">{% if editing %}Save changes{% else %}Create ticket{% endif %}</button>
         <a class="btn btn-link" href="{% url 'ticket-list' %}">Cancel</a>
       </div>
     </form>

@@ -1,74 +1,66 @@
-# Schema
+# Database schema
 
-This is the schema present after Session 1 migrations. PostgreSQL is the target database. The migrations first enable `citext`, used for case-insensitive unique staff email and requester email. Integer primary keys are Django `BigAutoField` unless stated otherwise. Timestamps use timezone-aware Django fields and are stored in UTC.
+The application uses PostgreSQL. Django's `BigAutoField` is the primary key unless noted. Timestamps are timezone-aware and stored in UTC. Migrations `tickets/0002` and `tickets/0003` add reply/history data and database immutability triggers.
 
 ## Application tables
 
 ### `accounts_user`
 
-- `id`: bigint primary key.
-- `password`: Django password hash (`varchar(128)`).
-- `last_login`: nullable timestamp with time zone.
-- `is_superuser`: boolean.
-- `email`: `citext`, unique, max 254 characters.
-- `full_name`: varchar(200), required.
-- `role`: varchar(20), required; choices `agent` and `supervisor`.
-- `is_active`: boolean, defaults true.
-- `is_staff`: boolean, defaults false.
-- `created_at`: timestamp with time zone, set on insert.
-- `groups`, `user_permissions`: Django auth many-to-many relations, included by `PermissionsMixin`.
-
-Database check constraint restricts `role` to the two approved values. Email uniqueness is case-insensitive because the column is PostgreSQL `citext`.
+- `id` bigint primary key; `password` Django password hash; nullable `last_login`.
+- `email` unique PostgreSQL `citext`; `full_name` varchar(200); `role` varchar(20), constrained to `agent` or `supervisor`.
+- `is_active`, `is_staff`, `is_superuser` booleans; `created_at` timestamp.
+- `groups` and `user_permissions` are Django auth many-to-many relations.
+- Ticket creator, assignee, collaborator, reply author, and event actor references protect users from deletion while records depend on them.
 
 ### `tickets_ticket`
 
-- `id`: bigint primary key.
-- `subject`: varchar(200); `description`: text.
-- `requester_name`: varchar(200); `requester_email`: `citext` (max 254).
-- `priority`: varchar(20), checked to `low`, `normal`, `high`, or `urgent`.
-- `category`: varchar(20), checked to `bug`, `billing`, `how_to`, or `other`.
-- `status`: varchar(20), checked to `new`, `open`, `pending`, `resolved`, or `closed`; defaults to `new`.
-- `assignee_id`: nullable FK to `accounts_user.id`, protected from user deletion.
-- `created_by_id`: FK to `accounts_user.id`, protected from user deletion.
-- `archived_at`, `closed_at`: nullable timestamps with time zone.
-- `created_at`, `updated_at`: timestamps with time zone.
-- `sla_cycle_number`, `sla_target_seconds`, `sla_elapsed_seconds`: positive integers; elapsed defaults to zero.
-- `sla_running_since`: nullable timestamp with time zone.
-- `sla_cycle_id`: nullable FK to `tickets_slacycle.id`, set null if the cycle row is deleted. It is nullable to allow insertion of the ticket and first cycle in a single transaction despite the two-way reference.
-
-Indexes cover `assignee_id`, `updated_at`, `created_at`, and active-ticket status (`status` where `archived_at IS NULL`).
+- `id` bigint primary key; `subject` varchar(200); `description` text.
+- Requester: `requester_name` varchar(200), `requester_email` `citext`.
+- `priority` constrained to low/normal/high/urgent; `category` to bug/billing/how_to/other; `status` to new/open/pending/resolved/closed.
+- Nullable `assignee_id` and required `created_by_id` reference `accounts_user` with `PROTECT`.
+- Nullable `archived_at`, `closed_at`; `created_at`, `updated_at` timestamps.
+- Current SLA cache: `sla_cycle_number`, `sla_target_seconds`, `sla_elapsed_seconds`, nullable `sla_running_since`, and nullable `sla_cycle_id` to `tickets_slacycle`. The nullable cycle link permits the ticket and first cycle to be created in one transaction.
+- Indexes: assignee, updated time, created time, and partial active status (`archived_at IS NULL`).
 
 ### `tickets_ticketcollaborator`
 
-- Composite primary key: (`ticket_id`, `user_id`), both foreign keys.
-- `added_by_id`: FK to `accounts_user.id`, protected from deletion.
-- `added_at`: timestamp with time zone, set on insert.
-- Additional index on (`user_id`, `ticket_id`) supports an agent's collaborative queue.
-
-The application treats `ticket_id`/`user_id` as a many-to-many relationship through this explicit junction table. The primary assignee relationship is one user to many tickets. At creation, the assignee/collaborator overlap cannot occur because collaborators are not yet managed in Session 1.
+- Composite primary key (`ticket_id`, `user_id`) forms the explicit many-to-many link between tickets and users.
+- `added_by_id` references the user who added the relation (`PROTECT`); `added_at` timestamp.
+- Reverse index (`user_id`, `ticket_id`) supports agent ticket scope.
 
 ### `tickets_slacycle`
 
-- `id`: bigint primary key.
-- `ticket_id`: FK to `tickets_ticket.id`.
-- `cycle_number`: positive integer.
-- `started_at`, nullable `ended_at`: timestamps with time zone.
-- `target_seconds`: positive integer.
-- nullable `final_elapsed_seconds`: positive integer.
-- Unique constraint on (`ticket_id`, `cycle_number`).
+- `id` primary key; `ticket_id` FK; `cycle_number`; `started_at`; nullable `ended_at`; `target_seconds`; nullable `final_elapsed_seconds`.
+- Unique (`ticket_id`, `cycle_number`). One ticket has many SLA cycles. The ticket's current-cycle FK points to the active or most recent cycle.
 
-One ticket has many SLA cycles. Session 1 creates the initial cycle and stores a small current-cycle cache on the ticket. Pause/resume and later cycle transitions are Session 4 work.
+### `tickets_reply`
 
-## Framework tables
+- `id` primary key; `ticket_id` FK; `author_id` FK to staff; `body` text; `visibility` (`internal` or `customer_visible`); `from_customer` boolean; `created_at` timestamp.
+- Check constraints restrict visibility, require non-whitespace body text, and require inbound customer messages to be customer-visible.
+- Index on (`ticket_id`, `created_at`). A ticket has many replies; each reply has one author.
+- PostgreSQL `BEFORE UPDATE OR DELETE` trigger raises an exception. The app has no edit/delete operation for replies.
 
-Django migrations also create standard auth tables (`auth_group`, `auth_permission`, and their join table), `django_content_type`, `django_migrations`, and `django_session`. The custom user model's group and permission relations point to those auth tables.
+### `tickets_ticketevent`
 
-## Constraint boundary
+- `id` primary key; `ticket_id` FK; `event_type`; `actor_id` FK; `created_at` timestamp.
+- Optional status before/after; optional old/new assignee FKs; optional one-to-one `reply_id`; optional `field_name`, `old_value`, `new_value`.
+- Event types are constrained to status_change, reassignment, reply_added, archive, restore, and field_change.
+- Index on (`ticket_id`, `created_at`); timeline tie-breaks by primary key. A ticket has many events. Each event has one actor and at most one reply link.
+- PostgreSQL `BEFORE UPDATE OR DELETE` trigger raises an exception. Event rows are append-only; changes to ticket data create a new event instead of rewriting history.
 
-PostgreSQL enforces foreign keys, unique email, unique ticket/cycle number, enum-like `CHECK` constraints, and the composite collaborator key. Django forms and the ticket service enforce non-empty trimmed text, actor/role rules, and which assignee values a user may submit. The service is the only ticket creation path. Later lifecycle rules will stay in the service because they need actor and transition context.
+## Relationships
 
-## Denormalisation and scale
+- User 1-to-many Tickets as creator and (optionally) assignee.
+- Ticket many-to-many Users as collaborators through `tickets_ticketcollaborator`.
+- Ticket 1-to-many Replies, Events, and SLA cycles.
+- User 1-to-many Replies and Events as author/actor.
+- Reply 1-to-0/1 TicketEvent through the event's unique reply FK.
+- Ticket 0/1-to-1 current SLA cycle through its nullable current-cycle FK, and 1-to-many historical cycles.
 
-The ticket duplicates current SLA cycle number, target, elapsed seconds, running start, and cycle id. The cycle table retains each cycle; the ticket cache will make current alert checks inexpensive. The cache correctness depends on later transition code updating it transactionally.
+## Framework tables and enforcement
 
-At 100x volume, the current queue is still an unpaginated, unfiltered list, so HTML rendering and transfer size fail first. Once Session 3 adds search and pagination, substring `ILIKE` on long descriptions will likely be the next database bottleneck without a trigram index. Dashboard/event queries are not implemented yet.
+Django also creates the standard auth, content-type, migration, and session tables. PostgreSQL enforces foreign keys, case-insensitive email uniqueness, allowed-value checks, collaborator/cycle uniqueness, and immutable reply/event triggers. Forms and service methods enforce trimmed input, actor scope, and transition rules. Mutating services use `transaction.atomic()` and lock the ticket row; ticket state, SLA changes, replies, and related events commit together.
+
+## Scope boundary
+
+Session 2 does not implement collaborator management, reassignment UI, alerts, dashboard analytics, search, bulk operations, or CSV export. The event schema supports reassignment records for the later reassignment workflow.

@@ -5,55 +5,64 @@
 <div class="d-flex justify-content-between align-items-start mb-3">
   <div>
     <h1 class="h3 mb-1">#{{ ticket.pk }} {{ ticket.subject }}</h1>
-    <p class="text-secondary mb-0">{{ ticket.get_status_display }} · {{ ticket.get_priority_display }} · {{ ticket.get_category_display }}</p>
+    <p class="text-secondary mb-0">{{ ticket.get_status_display }} · {{ ticket.get_priority_display }} · {{ ticket.get_category_display }}{% if ticket.archived_at %} · Archived{% endif %}</p>
   </div>
+  {% if can_act %}
+  <div class="d-flex gap-2">
+    <a class="btn btn-outline-secondary" href="{% url 'ticket-edit' ticket.pk %}">Edit</a>
+    {% if ticket.archived_at %}
+      <form method="post" action="{% url 'ticket-restore' ticket.pk %}">{% csrf_token %}<button class="btn btn-outline-primary">Restore</button></form>
+    {% else %}
+      <form method="post" action="{% url 'ticket-archive' ticket.pk %}">{% csrf_token %}<button class="btn btn-outline-secondary">Archive</button></form>
+    {% endif %}
+  </div>
+  {% endif %}
 </div>
-<div class="card mb-3">
-  <div class="card-body">
-    <h2 class="h5">Description</h2>
-    <p class="mb-0" style="white-space: pre-wrap;">{{ ticket.description }}</p>
-  </div>
+{% if messages %}{% for message in messages %}<div class="alert alert-{{ message.tags|default:'info' }}">{{ message }}</div>{% endfor %}{% endif %}
+<div class="card mb-3"><div class="card-body">
+  <h2 class="h5">Description</h2><p class="mb-0" style="white-space: pre-wrap">{{ ticket.description }}</p>
+</div></div>
+<div class="row g-3 mb-4">
+  <div class="col-md-6"><div class="card h-100"><div class="card-body">
+    <h2 class="h5">People</h2><dl class="row mb-0">
+      <dt class="col-5">Requester</dt><dd class="col-7">{{ ticket.requester_name }}<br>{{ ticket.requester_email }}</dd>
+      <dt class="col-5">Assignee</dt><dd class="col-7">{% if ticket.assignee %}{{ ticket.assignee.full_name }}{% else %}Unassigned{% endif %}</dd>
+      <dt class="col-5">Created by</dt><dd class="col-7">{{ ticket.created_by.full_name }}</dd>
+      <dt class="col-5">Collaborators</dt><dd class="col-7">{% for collaborator in ticket.collaborators.all %}<div>{{ collaborator.user.full_name }}</div>{% empty %}None{% endfor %}</dd>
+    </dl>
+  </div></div></div>
+  <div class="col-md-6"><div class="card h-100"><div class="card-body">
+    <h2 class="h5">Response clock</h2><dl class="row mb-0">
+      <dt class="col-5">Cycle</dt><dd class="col-7">{{ ticket.sla_cycle_number }}</dd>
+      <dt class="col-5">Target</dt><dd class="col-7">{{ target_hours }} hour{{ target_hours|pluralize }}</dd>
+      <dt class="col-5">Running since</dt><dd class="col-7">{% if ticket.sla_running_since %}{{ ticket.sla_running_since|date:'Y-m-d H:i' }} UTC{% else %}Paused or stopped{% endif %}</dd>
+      {% if reopen_deadline and ticket.status == 'closed' %}<dt class="col-5">Reopen by</dt><dd class="col-7">{{ reopen_deadline|date:'Y-m-d H:i' }} UTC</dd>{% endif %}
+      <dt class="col-5">Created</dt><dd class="col-7">{{ ticket.created_at|date:'Y-m-d H:i' }} UTC</dd>
+    </dl>
+  </div></div></div>
 </div>
-<div class="row g-3">
-  <div class="col-md-6">
-    <div class="card h-100">
-      <div class="card-body">
-        <h2 class="h5">People</h2>
-        <dl class="row mb-0">
-          <dt class="col-5">Requester</dt>
-          <dd class="col-7">{{ ticket.requester_name }}<br>{{ ticket.requester_email }}</dd>
-          <dt class="col-5">Assignee</dt>
-          <dd class="col-7">{% if ticket.assignee %}{{ ticket.assignee.full_name }}{% else %}Unassigned{% endif %}</dd>
-          <dt class="col-5">Created by</dt>
-          <dd class="col-7">{{ ticket.created_by.full_name }}</dd>
-          <dt class="col-5">Collaborators</dt>
-          <dd class="col-7">
-            {% for collaborator in ticket.collaborators.all %}
-              <div>{{ collaborator.user.full_name }}</div>
-            {% empty %}
-              None
-            {% endfor %}
-          </dd>
-        </dl>
-      </div>
-    </div>
-  </div>
-  <div class="col-md-6">
-    <div class="card h-100">
-      <div class="card-body">
-        <h2 class="h5">Response clock</h2>
-        <dl class="row mb-0">
-          <dt class="col-5">Cycle</dt>
-          <dd class="col-7">{{ ticket.sla_cycle_number }}</dd>
-          <dt class="col-5">Target</dt>
-          <dd class="col-7">{{ target_hours }} hour{{ target_hours|pluralize }}</dd>
-          <dt class="col-5">Running since</dt>
-          <dd class="col-7">{{ ticket.sla_running_since|date:"Y-m-d H:i" }} UTC</dd>
-          <dt class="col-5">Created</dt>
-          <dd class="col-7">{{ ticket.created_at|date:"Y-m-d H:i" }} UTC</dd>
-        </dl>
-      </div>
-    </div>
-  </div>
-</div>
+{% if can_act %}
+<div class="card mb-4"><div class="card-body">
+  <h2 class="h5">Ticket actions</h2>
+  {% if transition_options %}<form method="post" action="{% url 'ticket-transition' ticket.pk %}" class="d-flex gap-2 align-items-center mb-3">{% csrf_token %}<label for="to_status">Change status</label><select class="form-select w-auto" name="to_status" id="to_status" required>{% for value,label in transition_options %}<option value="{{ value }}">{{ label }}</option>{% endfor %}</select><button class="btn btn-primary">Update status</button></form>{% endif %}
+  <form method="post" action="{% url 'ticket-reply' ticket.pk %}">{% csrf_token %}<h3 class="h6">Add reply or internal note</h3>
+    {% if reply_form.non_field_errors %}<div class="text-danger">{{ reply_form.non_field_errors }}</div>{% endif %}
+    <div class="mb-2">{{ reply_form.body.errors }}<label class="form-label" for="id_body">Message</label>{{ reply_form.body }}</div>
+    <div class="mb-2">{{ reply_form.visibility.errors }}<label class="form-label" for="id_visibility">Visibility</label>{{ reply_form.visibility }}</div>
+    <div class="form-check mb-2">{{ reply_form.from_customer }}<label class="form-check-label" for="id_from_customer">This message was received from the customer</label>{{ reply_form.from_customer.errors }}</div>
+    <button class="btn btn-primary">Record reply</button>
+  </form>
+</div></div>
+{% endif %}
+<section><h2 class="h4 mb-3">Timeline</h2>
+  <ol class="list-group list-group-flush">
+    {% for event in timeline %}<li class="list-group-item">
+      <div class="d-flex justify-content-between"><strong>{{ event.get_event_type_display }}</strong><time class="text-secondary">{{ event.created_at|date:'Y-m-d H:i:s' }} UTC</time></div>
+      <div class="small text-secondary">By {{ event.actor.full_name }}</div>
+      {% if event.event_type == 'status_change' %}<p class="mb-0">{{ event.old_status|default:'—'|title }} → {{ event.new_status|title }}</p>{% endif %}
+      {% if event.event_type == 'field_change' %}<p class="mb-0">{{ event.field_name|title }} changed from “{{ event.old_value }}” to “{{ event.new_value }}”.</p>{% endif %}
+      {% if event.reply %}<div class="mt-2"><span class="badge text-bg-{% if event.reply.visibility == 'internal' %}warning{% else %}success{% endif %}">{% if event.reply.visibility == 'internal' %}Internal note{% else %}Customer-visible{% endif %}</span>{% if event.reply.from_customer %}<span class="badge text-bg-info">From customer</span>{% endif %}<p class="mb-0 mt-1" style="white-space: pre-wrap">{{ event.reply.body }}</p></div>{% endif %}
+    </li>{% empty %}<li class="list-group-item text-secondary">No activity has been recorded yet.</li>{% endfor %}
+  </ol>
+</section>
 {% endblock %}

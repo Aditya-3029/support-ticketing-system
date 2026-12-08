@@ -1,6 +1,9 @@
 from io import StringIO
+from datetime import timedelta
+from unittest.mock import patch
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import DatabaseError, connection, transaction
 from django.core.management import call_command
 from django.test import TestCase
 from django.urls import reverse
@@ -8,8 +11,13 @@ from django.utils import timezone
 
 from accounts.models import User
 from tickets.constants import SLA_TARGET_SECONDS
-from tickets.models import SlaCycle, Ticket, TicketCollaborator
-from tickets.services import create_ticket
+from tickets.models import Reply, SlaCycle, Ticket, TicketCollaborator, TicketEvent
+from tickets.services import (
+    add_reply, archive_ticket, create_ticket, edit_ticket, restore_ticket,
+    transition_ticket,
+)
+from tickets.lifecycle import LEGAL_TRANSITIONS
+from tickets.history import ticket_timeline
 
 
 class QueueAccessTests(TestCase):
@@ -73,6 +81,22 @@ class QueueAccessTests(TestCase):
         self.client.force_login(self.supervisor)
         response = self.client.get(reverse("ticket-detail", args=[999999]))
         self.assertEqual(response.status_code, 404)
+
+    def test_agent_cannot_edit_or_reply_to_an_unrelated_ticket(self):
+        self.client.force_login(self.agent_one)
+        edit = self.client.get(reverse("ticket-edit", args=[self.other.pk]))
+        reply = self.client.post(reverse("ticket-reply", args=[self.other.pk]), {
+            "body": "forged", "visibility": Reply.Visibility.CUSTOMER_VISIBLE,
+        })
+        self.assertEqual(edit.status_code, 404)
+        self.assertEqual(reply.status_code, 404)
+        self.assertFalse(Reply.objects.filter(ticket=self.other).exists())
+
+    def test_existing_detail_route_renders_timeline_and_actions(self):
+        self.client.force_login(self.agent_one)
+        response = self.client.get(reverse("ticket-detail", args=[self.own.pk]))
+        self.assertContains(response, "Timeline")
+        self.assertContains(response, "Add reply or internal note")
 
 
 class TicketCreateTests(TestCase):
@@ -157,6 +181,183 @@ class SeedCommandTests(TestCase):
         self.assertEqual(TicketCollaborator.objects.count(), 1)
 
 
+class TicketLifecycleTests(TestCase):
+    def setUp(self):
+        self.supervisor = _user("supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.agent = _user("agent@example.com", User.Role.AGENT, "Agent")
+
+    def test_every_status_pair_obeys_the_transition_allow_list(self):
+        for source in Ticket.Status.values:
+            for target in Ticket.Status.values:
+                with self.subTest(source=source, target=target):
+                    ticket = _create(self.supervisor, f"{source} to {target}", assignee=self.agent)
+                    ticket.status = source
+                    if source == Ticket.Status.CLOSED:
+                        ticket.closed_at = timezone.now() - timedelta(hours=1)
+                    ticket.save(update_fields=["status", "closed_at"])
+                    if target in LEGAL_TRANSITIONS[source]:
+                        transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=target)
+                        ticket.refresh_from_db()
+                        self.assertEqual(ticket.status, target)
+                    else:
+                        with self.assertRaises(ValidationError):
+                            transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=target)
+                        ticket.refresh_from_db()
+                        self.assertEqual(ticket.status, source)
+
+    def test_agent_cannot_close_even_when_transition_is_legal(self):
+        ticket = _create(self.agent, "Resolved ticket")
+        ticket.status = Ticket.Status.RESOLVED
+        ticket.save(update_fields=["status"])
+        with self.assertRaises(PermissionDenied):
+            transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.CLOSED)
+
+    def test_closed_ticket_reopens_at_window_boundary_and_starts_fresh_cycle(self):
+        ticket = _create(self.supervisor, "Closed ticket", assignee=self.agent)
+        ticket.status = Ticket.Status.CLOSED
+        ticket.closed_at = timezone.now() - timedelta(days=7)
+        ticket.sla_running_since = None
+        ticket.save(update_fields=["status", "closed_at", "sla_running_since"])
+        before = ticket.sla_cycle_number
+        with patch("tickets.services.timezone.now", return_value=ticket.closed_at + timedelta(days=7)):
+            transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        ticket.refresh_from_db()
+        self.assertEqual(ticket.sla_cycle_number, before + 1)
+        self.assertEqual(ticket.sla_elapsed_seconds, 0)
+        self.assertIsNotNone(ticket.sla_running_since)
+
+    def test_closed_ticket_cannot_reopen_after_window(self):
+        ticket = _create(self.supervisor, "Expired closed ticket")
+        ticket.status = Ticket.Status.CLOSED
+        ticket.closed_at = timezone.now() - timedelta(days=7, seconds=1)
+        ticket.save(update_fields=["status", "closed_at"])
+        with self.assertRaisesMessage(ValidationError, "outside the 7-day reopen window"):
+            transition_ticket(actor=self.supervisor, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+
+    def test_pending_pauses_then_open_resumes_clock(self):
+        ticket = _create(self.agent, "Clock ticket")
+        ticket.sla_running_since = timezone.now() - timedelta(seconds=11)
+        ticket.save(update_fields=["sla_running_since"])
+        transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.PENDING)
+        ticket.refresh_from_db()
+        self.assertGreaterEqual(ticket.sla_elapsed_seconds, 11)
+        self.assertIsNone(ticket.sla_running_since)
+        transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        ticket.refresh_from_db()
+        self.assertIsNotNone(ticket.sla_running_since)
+
+    def test_resolved_reopen_reuses_cycle_and_resume(self):
+        ticket = _create(self.agent, "Resolved cycle")
+        transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.RESOLVED)
+        cycle_id = ticket.sla_cycle_id
+        transition_ticket(actor=self.agent, ticket_id=ticket.pk, to_status=Ticket.Status.OPEN)
+        ticket.refresh_from_db()
+        cycle = SlaCycle.objects.get(pk=cycle_id)
+        self.assertEqual(ticket.sla_cycle_id, cycle_id)
+        self.assertIsNone(cycle.ended_at)
+        self.assertIsNotNone(ticket.sla_running_since)
+
+
+class TicketMutationTests(TestCase):
+    def setUp(self):
+        self.supervisor = _user("supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.agent = _user("agent@example.com", User.Role.AGENT, "Agent")
+        self.ticket = _create(self.agent, "Action ticket")
+
+    def test_agent_edits_allowed_fields_and_records_each_change(self):
+        edit_ticket(actor=self.agent, ticket_id=self.ticket.pk, values={"subject": "Updated subject"})
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.subject, "Updated subject")
+        event = TicketEvent.objects.get(ticket=self.ticket, event_type=TicketEvent.EventType.FIELD_CHANGE)
+        self.assertEqual((event.field_name, event.old_value, event.new_value), ("subject", "Action ticket", "Updated subject"))
+
+    def test_assignment_and_status_are_not_editable(self):
+        with self.assertRaises(ValidationError):
+            edit_ticket(actor=self.agent, ticket_id=self.ticket.pk, values={"assignee": self.supervisor})
+
+    def test_priority_edit_updates_target_without_resetting_elapsed(self):
+        self.ticket.sla_elapsed_seconds = 37
+        self.ticket.save(update_fields=["sla_elapsed_seconds"])
+        edit_ticket(actor=self.agent, ticket_id=self.ticket.pk, values={"priority": Ticket.Priority.URGENT})
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.sla_elapsed_seconds, 37)
+        self.assertEqual(self.ticket.sla_target_seconds, SLA_TARGET_SECONDS[Ticket.Priority.URGENT])
+
+    def test_inbound_reply_must_be_customer_visible(self):
+        with self.assertRaisesMessage(ValidationError, "must be customer-visible"):
+            add_reply(actor=self.agent, ticket_id=self.ticket.pk, body="Reply", visibility=Reply.Visibility.INTERNAL, from_customer=True)
+
+    def test_internal_and_customer_visible_replies_are_recorded(self):
+        internal = add_reply(actor=self.agent, ticket_id=self.ticket.pk, body="Private note", visibility=Reply.Visibility.INTERNAL)
+        public = add_reply(actor=self.agent, ticket_id=self.ticket.pk, body="Sent response", visibility=Reply.Visibility.CUSTOMER_VISIBLE)
+        self.assertEqual(internal.visibility, Reply.Visibility.INTERNAL)
+        self.assertFalse(internal.from_customer)
+        self.assertEqual(public.visibility, Reply.Visibility.CUSTOMER_VISIBLE)
+        self.assertEqual(TicketEvent.objects.filter(event_type=TicketEvent.EventType.REPLY_ADDED).count(), 2)
+
+    def test_inbound_customer_reply_reopens_pending_ticket_atomically(self):
+        transition_ticket(actor=self.agent, ticket_id=self.ticket.pk, to_status=Ticket.Status.OPEN)
+        transition_ticket(actor=self.agent, ticket_id=self.ticket.pk, to_status=Ticket.Status.PENDING)
+        reply = add_reply(actor=self.agent, ticket_id=self.ticket.pk, body="Customer answered", visibility=Reply.Visibility.CUSTOMER_VISIBLE, from_customer=True)
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.status, Ticket.Status.OPEN)
+        self.assertIsNotNone(self.ticket.sla_running_since)
+        self.assertTrue(TicketEvent.objects.filter(reply=reply, event_type=TicketEvent.EventType.REPLY_ADDED).exists())
+        self.assertTrue(TicketEvent.objects.filter(event_type=TicketEvent.EventType.STATUS_CHANGE, old_status=Ticket.Status.PENDING, new_status=Ticket.Status.OPEN).exists())
+
+    def test_archive_pauses_and_restore_resumes_active_clock_with_events(self):
+        archive_ticket(actor=self.agent, ticket_id=self.ticket.pk)
+        self.ticket.refresh_from_db()
+        self.assertIsNotNone(self.ticket.archived_at)
+        self.assertIsNone(self.ticket.sla_running_since)
+        restore_ticket(actor=self.agent, ticket_id=self.ticket.pk)
+        self.ticket.refresh_from_db()
+        self.assertIsNone(self.ticket.archived_at)
+        self.assertIsNotNone(self.ticket.sla_running_since)
+        self.assertEqual(list(TicketEvent.objects.filter(ticket=self.ticket).values_list("event_type", flat=True)), ["archive", "restore"])
+
+    def test_timeline_is_chronological_and_includes_replies(self):
+        reply = add_reply(actor=self.agent, ticket_id=self.ticket.pk, body="First", visibility=Reply.Visibility.CUSTOMER_VISIBLE)
+        transition_ticket(actor=self.agent, ticket_id=self.ticket.pk, to_status=Ticket.Status.OPEN)
+        events = list(ticket_timeline(self.ticket))
+        self.assertEqual(events, sorted(events, key=lambda event: (event.created_at, event.pk)))
+        self.assertEqual(events[0].reply_id, reply.pk)
+
+    def test_database_rejects_reply_and_event_update_or_delete(self):
+        if connection.vendor != "postgresql":
+            self.skipTest("Immutability triggers are PostgreSQL-specific")
+        reply = add_reply(actor=self.agent, ticket_id=self.ticket.pk, body="Immutable", visibility=Reply.Visibility.INTERNAL)
+        event = TicketEvent.objects.get(reply=reply)
+        for table, pk in (("tickets_reply", reply.pk), ("tickets_ticketevent", event.pk)):
+            for operation in ("UPDATE", "DELETE"):
+                with self.subTest(table=table, operation=operation):
+                    sql = f"UPDATE {table} SET id = id WHERE id = %s" if operation == "UPDATE" else f"DELETE FROM {table} WHERE id = %s"
+                    with self.assertRaises(DatabaseError):
+                        with transaction.atomic():
+                            with connection.cursor() as cursor:
+                                cursor.execute(sql, [pk])
+
+    def test_reply_and_audit_event_roll_back_if_automatic_reopen_fails(self):
+        transition_ticket(actor=self.agent, ticket_id=self.ticket.pk, to_status=Ticket.Status.OPEN)
+        transition_ticket(actor=self.agent, ticket_id=self.ticket.pk, to_status=Ticket.Status.PENDING)
+        reply_count = Reply.objects.count()
+        event_count = TicketEvent.objects.count()
+        with patch("tickets.services._transition_locked", side_effect=ValidationError("forced failure")):
+            with self.assertRaises(ValidationError):
+                add_reply(actor=self.agent, ticket_id=self.ticket.pk, body="Customer response", visibility=Reply.Visibility.CUSTOMER_VISIBLE, from_customer=True)
+        self.assertEqual(Reply.objects.count(), reply_count)
+        self.assertEqual(TicketEvent.objects.count(), event_count)
+
+    def test_agent_cannot_close_from_detail_action(self):
+        self.ticket.status = Ticket.Status.RESOLVED
+        self.ticket.save(update_fields=["status"])
+        self.client.force_login(self.agent)
+        response = self.client.post(reverse("ticket-transition", args=[self.ticket.pk]), {"to_status": Ticket.Status.CLOSED})
+        self.assertRedirects(response, reverse("ticket-detail", args=[self.ticket.pk]))
+        self.ticket.refresh_from_db()
+        self.assertEqual(self.ticket.status, Ticket.Status.RESOLVED)
 def _user(email, role, full_name):
     return User.objects.create_user(
         email=email,

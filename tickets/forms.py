@@ -1,7 +1,7 @@
 from django import forms
 
 from accounts.models import User
-from tickets.models import Ticket
+from tickets.models import Reply, Ticket
 
 
 class ActiveUserChoiceField(forms.ModelChoiceField):
@@ -60,3 +60,68 @@ def _required_text(value, message):
     if not cleaned:
         raise forms.ValidationError(message)
     return cleaned
+
+
+class TicketEditForm(forms.ModelForm):
+    class Meta:
+        model = Ticket
+        fields = (
+            "subject",
+            "description",
+            "requester_name",
+            "requester_email",
+            "priority",
+            "category",
+        )
+        widgets = {"description": forms.Textarea(attrs={"rows": 6})}
+
+    def clean_subject(self):
+        return _required_text(self.cleaned_data["subject"], "Enter a subject.")
+
+    def clean_description(self):
+        return _required_text(self.cleaned_data["description"], "Enter a description.")
+
+    def clean_requester_name(self):
+        return _required_text(self.cleaned_data["requester_name"], "Enter the requester's name.")
+
+    def clean_requester_email(self):
+        return User.objects.normalize_email(self.cleaned_data["requester_email"].strip())
+
+
+class TicketReplyForm(forms.Form):
+    body = forms.CharField(
+        strip=False,
+        widget=forms.Textarea(attrs={"rows": 5, "class": "form-control"}),
+        error_messages={"required": "Enter a reply message."},
+    )
+    visibility = forms.ChoiceField(
+        choices=Reply.Visibility.choices,
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    from_customer = forms.BooleanField(
+        required=False,
+        label="This message was received from the customer",
+        widget=forms.CheckboxInput(attrs={"class": "form-check-input"}),
+    )
+
+    def clean_body(self):
+        return _required_text(self.cleaned_data["body"], "Enter a reply message.")
+
+    def clean(self):
+        cleaned = super().clean()
+        if (
+            cleaned.get("from_customer")
+            and cleaned.get("visibility") != Reply.Visibility.CUSTOMER_VISIBLE
+        ):
+            self.add_error(
+                "from_customer",
+                "An inbound customer reply must be customer-visible.",
+            )
+        return cleaned
+
+
+class TicketTransitionForm(forms.Form):
+    to_status = forms.ChoiceField(
+        choices=Ticket.Status.choices,
+        widget=forms.Select(attrs={"class": "form-select w-auto"}),
+    )

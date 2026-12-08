@@ -141,3 +141,129 @@ class SlaCycle(models.Model):
 
     def __str__(self):
         return f"Ticket {self.ticket_id} cycle {self.cycle_number}"
+
+
+class Reply(models.Model):
+    class Visibility(models.TextChoices):
+        INTERNAL = "internal", "Internal note"
+        CUSTOMER_VISIBLE = "customer_visible", "Customer-visible reply"
+
+    ticket = models.ForeignKey(
+        Ticket,
+        on_delete=models.CASCADE,
+        related_name="replies",
+    )
+    author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="ticket_replies",
+    )
+    body = models.TextField()
+    visibility = models.CharField(max_length=20, choices=Visibility.choices)
+    from_customer = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(visibility__in=["internal", "customer_visible"]),
+                name="reply_visibility_valid",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(body__regex=r"\S"),
+                name="reply_body_not_blank",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(from_customer=False)
+                | models.Q(visibility="customer_visible"),
+                name="customer_reply_visible",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["ticket", "created_at"], name="reply_ticket_created_idx"),
+        ]
+
+    def __str__(self):
+        return f"Reply {self.pk} on ticket {self.ticket_id}"
+
+
+class TicketEvent(models.Model):
+    class EventType(models.TextChoices):
+        STATUS_CHANGE = "status_change", "Status change"
+        REASSIGNMENT = "reassignment", "Reassignment"
+        REPLY_ADDED = "reply_added", "Reply added"
+        ARCHIVE = "archive", "Archived"
+        RESTORE = "restore", "Restored"
+        FIELD_CHANGE = "field_change", "Field change"
+
+    ticket = models.ForeignKey(
+        Ticket,
+        on_delete=models.CASCADE,
+        related_name="events",
+    )
+    event_type = models.CharField(max_length=30, choices=EventType.choices)
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="ticket_events",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    old_status = models.CharField(
+        max_length=20,
+        choices=Ticket.Status.choices,
+        null=True,
+        blank=True,
+    )
+    new_status = models.CharField(
+        max_length=20,
+        choices=Ticket.Status.choices,
+        null=True,
+        blank=True,
+    )
+    old_assignee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="ticket_events_old_assignee",
+    )
+    new_assignee = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="ticket_events_new_assignee",
+    )
+    reply = models.OneToOneField(
+        Reply,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="history_event",
+    )
+    field_name = models.CharField(max_length=50, null=True, blank=True)
+    old_value = models.TextField(null=True, blank=True)
+    new_value = models.TextField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(
+                    event_type__in=[
+                        "status_change",
+                        "reassignment",
+                        "reply_added",
+                        "archive",
+                        "restore",
+                        "field_change",
+                    ]
+                ),
+                name="ticket_event_type_valid",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["ticket", "created_at"], name="event_ticket_created_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.get_event_type_display()} on ticket {self.ticket_id}"

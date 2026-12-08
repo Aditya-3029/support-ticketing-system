@@ -39,3 +39,12 @@
 ## Reversals
 
 No implementation decision has been reversed in Session 1. The README requires documenting an actual reversal; one will be recorded if a later session changes a prior choice. No reversal is being invented to fill the template.
+
+## Session 2 implementation notes
+
+- Kept the single existing Django-rendered ticket detail endpoint and extended its view/template; separate POST routes handle edit, reply, transition, archive, and restore actions.
+- Kept the approved seven-day closed-ticket reopen window configurable with `TICKET_REOPEN_WINDOW`; the exact deadline is inclusive.
+- Mutations lock the ticket row and use one database transaction for ticket/SLA state and corresponding reply/event history.
+- PostgreSQL row triggers reject UPDATE/DELETE on replies and ticket events. This enforces append-only history below the Django ORM as approved.
+- Session 2 adds event fields for reassignment history, while the reassignment action itself remains in Session 3 as the roadmap specifies.
+- No approved architectural or business decision was changed. No new policy values were inferred beyond the already approved/configured seven-day window and status rules.

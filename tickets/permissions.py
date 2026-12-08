@@ -21,8 +21,16 @@ def visible_tickets(user):
 def can_view_ticket(user, ticket):
     """Whether this user may open the ticket, including an archived one."""
 
+    if not user.is_authenticated or not user.is_active:
+        return False
     if user.role == User.Role.SUPERVISOR:
         return True
     if ticket.assignee_id == user.id:
         return True
     return ticket.collaborators.filter(user=user).exists()
+
+
+def can_act_on_ticket(user, ticket):
+    """Current Session 2 ticket actions use the same scope as ticket reads."""
+
+    return can_view_ticket(user, ticket)

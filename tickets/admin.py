@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from tickets.models import SlaCycle, Ticket
+from tickets.models import Reply, SlaCycle, Ticket, TicketEvent
 
 
 class ReadOnlyAdmin(admin.ModelAdmin):
@@ -26,3 +26,13 @@ class TicketAdmin(ReadOnlyAdmin):
 @admin.register(SlaCycle)
 class SlaCycleAdmin(ReadOnlyAdmin):
     list_display = ("id", "ticket", "cycle_number", "started_at", "ended_at")
+
+
+@admin.register(Reply)
+class ReplyAdmin(ReadOnlyAdmin):
+    list_display = ("id", "ticket", "author", "visibility", "from_customer", "created_at")
+
+
+@admin.register(TicketEvent)
+class TicketEventAdmin(ReadOnlyAdmin):
+    list_display = ("id", "ticket", "event_type", "actor", "created_at")

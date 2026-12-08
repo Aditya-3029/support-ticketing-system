@@ -1,12 +1,18 @@
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404
 from django.shortcuts import get_object_or_404, redirect, render
 
-from tickets.forms import TicketCreateForm
-from tickets.models import Ticket
-from tickets.permissions import can_view_ticket, visible_tickets
-from tickets.services import create_ticket
+from tickets.forms import TicketCreateForm, TicketEditForm, TicketReplyForm, TicketTransitionForm
+from tickets.history import ticket_timeline
+from tickets.lifecycle import reopen_deadline, transition_options
+from tickets.models import Reply, Ticket
+from tickets.permissions import can_act_on_ticket, can_view_ticket, visible_tickets
+from tickets.services import (
+    add_reply, archive_ticket, create_ticket, edit_ticket, restore_ticket,
+    transition_ticket,
+)
 
 
 @login_required
@@ -30,11 +36,118 @@ def ticket_detail(request, ticket_id):
     # Same response as a missing ticket, so an agent cannot probe ids.
     if not can_view_ticket(request.user, ticket):
         raise Http404("Ticket not found.")
+    reply_form = TicketReplyForm()
     return render(
         request,
         "tickets/detail.html",
-        {"ticket": ticket, "target_hours": ticket.sla_target_seconds // 3600},
+        {
+            "ticket": ticket,
+            "target_hours": ticket.sla_target_seconds // 3600,
+            "timeline": ticket_timeline(ticket),
+            "transition_form": TicketTransitionForm(),
+            "transition_options": transition_options(ticket, request.user),
+            "reply_form": reply_form,
+            "can_act": can_act_on_ticket(request.user, ticket),
+            "reopen_deadline": reopen_deadline(ticket),
+        },
     )
+
+
+@login_required
+def ticket_edit(request, ticket_id):
+    ticket = _action_ticket(request, ticket_id)
+    if request.method == "POST":
+        form = TicketEditForm(request.POST, instance=ticket)
+        if form.is_valid():
+            try:
+                edit_ticket(actor=request.user, ticket_id=ticket_id, values=form.cleaned_data)
+            except (ValidationError, PermissionDenied) as exc:
+                form.add_error(None, exc)
+            else:
+                messages.success(request, "Ticket details updated.")
+                return redirect("ticket-detail", ticket_id=ticket_id)
+    else:
+        form = TicketEditForm(instance=ticket)
+    return render(request, "tickets/form.html", {"form": form, "ticket": ticket, "editing": True})
+
+
+@login_required
+def ticket_reply(request, ticket_id):
+    if request.method != "POST":
+        return redirect("ticket-detail", ticket_id=ticket_id)
+    ticket = _action_ticket(request, ticket_id)
+    form = TicketReplyForm(request.POST)
+    if form.is_valid():
+        try:
+            add_reply(actor=request.user, ticket_id=ticket_id, **form.cleaned_data)
+        except (ValidationError, PermissionDenied) as exc:
+            form.add_error(None, exc)
+        else:
+            messages.success(request, "Reply recorded.")
+            return redirect("ticket-detail", ticket_id=ticket_id)
+    return _detail_with_reply_form(request, ticket, form)
+
+
+@login_required
+def ticket_transition(request, ticket_id):
+    if request.method != "POST":
+        return redirect("ticket-detail", ticket_id=ticket_id)
+    ticket = _action_ticket(request, ticket_id)
+    form = TicketTransitionForm(request.POST)
+    if form.is_valid():
+        try:
+            transition_ticket(actor=request.user, ticket_id=ticket_id, **form.cleaned_data)
+        except (ValidationError, PermissionDenied) as exc:
+            messages.error(request, str(exc))
+        else:
+            messages.success(request, "Ticket status updated.")
+    else:
+        messages.error(request, "Choose a valid ticket status.")
+    return redirect("ticket-detail", ticket_id=ticket_id)
+
+
+@login_required
+def ticket_archive(request, ticket_id):
+    if request.method == "POST":
+        try:
+            archive_ticket(actor=request.user, ticket_id=ticket_id)
+        except (ValidationError, PermissionDenied) as exc:
+            messages.error(request, str(exc))
+        else:
+            messages.success(request, "Ticket archived.")
+    return redirect("ticket-detail", ticket_id=ticket_id)
+
+
+@login_required
+def ticket_restore(request, ticket_id):
+    if request.method == "POST":
+        try:
+            restore_ticket(actor=request.user, ticket_id=ticket_id)
+        except (ValidationError, PermissionDenied) as exc:
+            messages.error(request, str(exc))
+        else:
+            messages.success(request, "Ticket restored.")
+    return redirect("ticket-detail", ticket_id=ticket_id)
+
+
+def _action_ticket(request, ticket_id):
+    ticket = get_object_or_404(Ticket, pk=ticket_id)
+    if not can_act_on_ticket(request.user, ticket):
+        raise Http404("Ticket not found.")
+    return ticket
+
+
+def _detail_with_reply_form(request, ticket, reply_form):
+    return render(request, "tickets/detail.html", {
+        "ticket": ticket,
+        "target_hours": ticket.sla_target_seconds // 3600,
+        "timeline": ticket_timeline(ticket),
+        "transition_form": TicketTransitionForm(),
+        "transition_options": transition_options(ticket, request.user),
+        "reply_form": reply_form,
+        "can_act": can_act_on_ticket(request.user, ticket),
+        "reopen_deadline": reopen_deadline(ticket),
+    })
 
 
 @login_required

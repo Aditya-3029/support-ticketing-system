@@ -4,6 +4,7 @@ Connection details come from the environment. Nothing here is a secret.
 """
 
 import os
+from datetime import timedelta
 from pathlib import Path
 
 import dj_database_url
@@ -113,6 +114,7 @@ if not DEBUG:
     }
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+TICKET_REOPEN_WINDOW = timedelta(days=7)
 
 if not DEBUG:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
