@@ -3,8 +3,8 @@
 ## Links and deployment
 
 - **Public GitHub repository:** [Aditya-3029/support-ticketing-system](https://github.com/Aditya-3029/support-ticketing-system)
-- **Live application:** Not deployed yet. A public application URL is still required before final submission.
-- **Hosting status:** `render.yaml` prepares a Render/Gunicorn service. The Supabase database and Render service still need provisioning and configuration. See the deployment checklist below; no host sleep behavior has been verified.
+- **Live application:** [https://support-ticketing-system-lkd1.onrender.com](https://support-ticketing-system-lkd1.onrender.com)
+- **Deployment status:** Successfully deployed on **10 December 2026**: Django web service on Render with a Supabase PostgreSQL database. The production application is available at the live URL above.
 
 ## Local demo accounts
 
@@ -24,8 +24,8 @@ On a fresh local database, `python manage.py seed` creates these accounts and pr
 |---|---|---|
 | Frontend | Django templates, HTML/CSS, vanilla JavaScript; Bootstrap and Chart.js loaded from CDNs | Same-origin forms and server-rendered pages fit the role-based workflow without a separate client application. |
 | Backend | Django 5.2, Python, Gunicorn for the configured production server | Authentication, permissions, forms, services, and HTML responses stay in one application. |
-| Database | PostgreSQL 16 locally; production PostgreSQL provider not yet provisioned | Relational constraints, transactions, case-insensitive email fields, SQL aggregation, and immutable-history triggers. |
-| Hosting | Render configuration present; Supabase/Render deployment not completed | The checked-in service config is prepared for environment-based deployment; no live host is claimed. |
+| Database | PostgreSQL 16 locally; Supabase PostgreSQL in production | Relational constraints, transactions, case-insensitive email fields, SQL aggregation, and immutable-history triggers. |
+| Hosting | Render Django web service | Production deployment completed on 10 December 2026. |
 
 ## Assignment goal checklist
 
@@ -42,21 +42,21 @@ On a fresh local database, `python manage.py seed` creates these accounts and pr
 | 9 | Immutable history | Done | Ticket events/replies are append-only at the PostgreSQL trigger level. |
 | 10 | SLA alerts | Done | Request-time warning/breach alerts, acknowledgement, navigation count and cycle semantics. |
 
-All ten application goals are implemented and have automated coverage. The required live deployment is still outstanding, so this is not yet a complete hosted submission.
+All ten application goals are implemented and have automated coverage. The production deployment is complete; reviewer access details and any observed host sleep/wake behavior should be confirmed before final submission.
 
 ## Verification
 
 The latest full local PostgreSQL run passed **110 tests**. `manage.py check`, `makemigrations --check --dry-run`, and `git diff --check` passed. The seed command was run twice; the second run did not add duplicate seed-owned records, and five legacy tickets remained unchanged.
 
-## Remaining deployment checklist
+## Deployment and final submission checklist
 
-- Create a Supabase PostgreSQL project and provision database credentials.
-- Create the Render web service from `render.yaml` and set `DATABASE_URL`, `ALLOWED_HOSTS`, and `CSRF_TRUSTED_ORIGINS`; use a generated production `SECRET_KEY` and `DEBUG=false`.
-- Confirm Supabase network/SSL settings, Render connectivity, allowed host and HTTPS origin values, and production migrations/static-file collection.
-- Run the seed command in the deployed environment and verify the demo records without resetting existing account passwords.
-- Confirm actual production demo credentials securely, then document only the intended reviewer credentials here.
-- Add the verified live URL and any observed free-tier sleep/wake behavior above.
-- Commit this completed submission and the reviewed Session 5 changes before sending the repository and live URLs.
+- [x] Create a Supabase PostgreSQL project and provision its production connection.
+- [x] Create the Render web service from `render.yaml` and configure production environment settings without storing secrets in the repository.
+- [x] Deploy successfully and make the application available over HTTPS; production migrations and static assets are part of the configured deployment.
+- [ ] Run or verify the seed command in the deployed environment without resetting existing account passwords.
+- [ ] Confirm actual production demo credentials securely, then document only the intended reviewer credentials here.
+- [x] Add the verified live URL above. Confirm any observed free-tier sleep/wake behavior before describing it to reviewers.
+- [ ] Commit this deployment update before sending the final submission details.
 
 ## Time and reflection
 
