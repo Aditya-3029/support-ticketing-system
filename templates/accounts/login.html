@@ -1,40 +1,28 @@
 {% extends "base.html" %}
 {% block title %}Sign in{% endblock %}
 {% block content %}
-<div class="row justify-content-center">
-  <div class="col-md-5">
-    <h1 class="h3 mb-3">Sign in</h1>
-    <form method="post" novalidate>
-      {% csrf_token %}
-      {% if form.non_field_errors %}
-        <div class="alert alert-danger" role="alert">{{ form.non_field_errors }}</div>
-      {% endif %}
-      <div class="mb-3">
-        <label class="form-label" for="{{ form.username.id_for_label }}">Email</label>
-        <input
-          type="email"
-          name="username"
-          id="{{ form.username.id_for_label }}"
-          class="form-control"
-          value="{{ form.username.value|default:'' }}"
-          autocomplete="username"
-          required
-          autofocus
-        >
-      </div>
-      <div class="mb-3">
-        <label class="form-label" for="{{ form.password.id_for_label }}">Password</label>
-        <input
-          type="password"
-          name="password"
-          id="{{ form.password.id_for_label }}"
-          class="form-control"
-          autocomplete="current-password"
-          required
-        >
-      </div>
-      <button class="btn btn-primary" type="submit">Sign in</button>
-    </form>
-  </div>
-</div>
+<section class="auth-card" aria-labelledby="login-heading">
+  <a class="brand-lockup auth-brand" href="{% url 'home' %}" aria-label="Support Queue home">
+    <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M4 6.75A2.75 2.75 0 0 1 6.75 4h10.5A2.75 2.75 0 0 1 20 6.75v7.5A2.75 2.75 0 0 1 17.25 17H10l-5 3v-5.25A2.75 2.75 0 0 1 4 12.5v-5.75Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8 9h8M8 12.5h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+    <span>Support<span class="brand-light">Queue</span></span>
+  </a>
+  <h1 class="auth-heading" id="login-heading">Welcome back</h1>
+  <p class="auth-subtitle">Sign in to manage your support workspace.</p>
+  <form method="post" novalidate data-loading-form>
+    {% csrf_token %}
+    {% if form.non_field_errors %}<div class="alert alert-error" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+    <div class="mb-3">
+      <label class="form-label" for="{{ form.username.id_for_label }}">Email</label>
+      {% if form.username.errors %}<div class="field-error" id="email-error">{{ form.username.errors }}</div>{% endif %}
+      <input type="email" name="username" id="{{ form.username.id_for_label }}" class="form-control{% if form.username.errors %} is-invalid{% endif %}" value="{{ form.username.value|default:'' }}" autocomplete="username" required autofocus placeholder="you@company.com"{% if form.username.errors %} aria-invalid="true" aria-describedby="email-error"{% endif %}>
+    </div>
+    <div class="mb-3">
+      <label class="form-label" for="{{ form.password.id_for_label }}">Password</label>
+      {% if form.password.errors %}<div class="field-error" id="password-error">{{ form.password.errors }}</div>{% endif %}
+      <div class="password-field"><input type="password" name="password" id="{{ form.password.id_for_label }}" class="form-control{% if form.password.errors %} is-invalid{% endif %}" autocomplete="current-password" required placeholder="Enter your password"{% if form.password.errors %} aria-invalid="true" aria-describedby="password-error"{% endif %}><button class="password-toggle" type="button" aria-controls="{{ form.password.id_for_label }}" aria-label="Show password" aria-pressed="false" data-password-toggle>Show</button></div>
+    </div>
+    <button class="btn btn-primary auth-submit" type="submit" data-loading-label="Signing in…">Sign in</button>
+  </form>
+  <p class="auth-footer">Authorized team members only</p>
+</section>
 {% endblock %}

@@ -1,15 +1,20 @@
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.http import Http404
+import csv
+import unicodedata
+
+from django.http import Http404, QueryDict, StreamingHttpResponse
 from django.core.paginator import Paginator
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
-from django.views.decorators.http import require_POST
+from django.views.decorators.http import require_GET, require_POST
 
 from accounts.models import User
 from tickets.dashboard import dashboard_data
+from tickets.bulk_actions import process_bulk_action
 from tickets.forms import (
+    BulkTicketActionForm,
     TicketCollaboratorForm,
     TicketCreateForm,
     TicketEditForm,
@@ -22,7 +27,7 @@ from tickets.history import ticket_timeline
 from tickets.lifecycle import reopen_deadline, transition_options
 from tickets.models import Reply, Ticket
 from tickets.permissions import can_act_on_ticket, can_view_ticket, visible_tickets
-from tickets.queries import filter_ticket_queue
+from tickets.queries import filter_ticket_queue, safe_queue_return_query
 from tickets.services import (
     acknowledge_sla_alert,
     add_collaborator,
@@ -91,8 +96,12 @@ def ticket_list(request):
     # Keep the role-scoped queryset as the base for every user-controlled query.
     filter_form, queryset = filter_ticket_queue(visible_tickets(request.user), request.GET)
     page_obj = Paginator(queryset, PAGE_SIZE).get_page(request.GET.get("page"))
-    query_params = request.GET.copy()
-    query_params.pop("page", None)
+    pagination_query = safe_queue_return_query(request.GET)
+    bulk_return_query = safe_queue_return_query(
+        request.GET,
+        include_page="page" in request.GET,
+        page_number=page_obj.number,
+    )
     return render(
         request,
         "tickets/list.html",
@@ -101,9 +110,113 @@ def ticket_list(request):
             "ticket_count": page_obj.paginator.count,
             "page_obj": page_obj,
             "filter_form": filter_form,
-            "pagination_query": query_params.urlencode(),
+            "pagination_query": pagination_query,
+            "csv_export_query": pagination_query,
+            "bulk_return_query": bulk_return_query,
+            "bulk_action_form": (
+                BulkTicketActionForm()
+                if request.user.role == User.Role.SUPERVISOR
+                else None
+            ),
         },
     )
+
+
+@login_required
+@require_GET
+def ticket_csv_export(request):
+    if request.user.role != User.Role.SUPERVISOR or not request.user.is_active:
+        raise PermissionDenied("Only supervisors can export tickets.")
+
+    _, queryset = filter_ticket_queue(visible_tickets(request.user), request.GET)
+
+    class Echo:
+        def write(self, value):
+            return value
+
+    writer = csv.writer(Echo())
+    headers = [
+        "Ticket ID", "Subject", "Requester name", "Requester email", "Priority",
+        "Category", "Status", "Assignee", "Created timestamp", "Updated timestamp",
+    ]
+
+    def safe_cell(value):
+        text = "" if value is None else str(value)
+        first_significant = next(
+            (
+                char
+                for char in text
+                if not (char.isspace() or unicodedata.category(char).startswith("C"))
+            ),
+            "",
+        )
+        if first_significant in {"=", "+", "-", "@"}:
+            return "'" + text
+        return text
+
+    def rows():
+        yield writer.writerow(headers)
+        for ticket in queryset.iterator(chunk_size=500):
+            values = [
+                ticket.pk,
+                ticket.subject,
+                ticket.requester_name,
+                ticket.requester_email,
+                ticket.get_priority_display(),
+                ticket.get_category_display(),
+                ticket.get_status_display(),
+                ticket.assignee.full_name if ticket.assignee else "Unassigned",
+                ticket.created_at.isoformat(),
+                ticket.updated_at.isoformat(),
+            ]
+            yield writer.writerow([safe_cell(value) for value in values])
+
+    response = StreamingHttpResponse(rows(), content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = 'attachment; filename="support-tickets.csv"'
+    return response
+
+
+@login_required
+@require_POST
+def ticket_bulk_action(request):
+    if request.user.role != User.Role.SUPERVISOR or not request.user.is_active:
+        raise PermissionDenied("Only supervisors can perform bulk ticket actions.")
+
+    form = BulkTicketActionForm(request.POST)
+    valid = form.is_valid()
+    request_error = None if valid else _bulk_form_error(form)
+    results = process_bulk_action(
+        actor=request.user,
+        selected_ids=request.POST.getlist("ticket_ids"),
+        action=form.cleaned_data.get("action", request.POST.get("action", "")),
+        new_assignee_id=(
+            form.cleaned_data.get("assignee").pk
+            if form.cleaned_data.get("assignee")
+            else None
+        ),
+        request_error=request_error,
+    )
+    return render(
+        request,
+        "tickets/bulk_results.html",
+        {
+            "results": results,
+            "empty_selection": not request.POST.getlist("ticket_ids"),
+            "return_query": safe_queue_return_query(
+                request.POST.get("return_query", ""),
+                include_page=True,
+            ),
+        },
+    )
+
+
+def _bulk_form_error(form):
+    errors = [str(error) for error in form.non_field_errors()]
+    for field_name, field_errors in form.errors.items():
+        if field_name == "__all__":
+            continue
+        errors.extend(str(error) for error in field_errors)
+    return "; ".join(errors) or "Correct the bulk action details and try again."
 
 
 @login_required

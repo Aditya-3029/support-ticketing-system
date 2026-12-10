@@ -14,6 +14,10 @@ flowchart TD
     Alerts[Request-time SLA alert evaluation]
     Dashboard[Role-scoped dashboard aggregates]
     History[Append-only event and timeline helpers]
+    Queue[Role-scoped queue query]
+    Bulk[Supervisor bulk action service]
+    Export[Supervisor CSV stream]
+    Seed[Atomic demo seed command]
     DB[(PostgreSQL)]
     Triggers[Reply and event immutability triggers]
 
@@ -30,6 +34,13 @@ flowchart TD
     Views -->|render unified timeline| Browser
     Views --> Alerts
     Views --> Dashboard
+    Views --> Queue
+    Views --> Bulk
+    Views --> Export
+    Bulk --> Services
+    Seed --> Services
+    Export -->|filtered queryset iterator| DB
+    Seed -->|seed_key-owned rows| DB
     Alerts -->|annotated elapsed-time query| DB
     Dashboard -->|SQL aggregates and weekly event groups| DB
     Views -->|transactional acknowledgement| Services
@@ -42,6 +53,16 @@ flowchart TD
 3. Forms validate input shape. The service rechecks scope and locks the ticket with `select_for_update()`, so concurrent state changes serialize.
 4. A single `transaction.atomic()` encloses the ticket mutation, SLA cycle/cache update, reply insert, and audit event insert. Database constraints reject invalid stored values; database triggers reject reply/event updates and deletes.
 5. The detail page loads events in `created_at, pk` order and renders reply content from the linked immutable reply row. Internal notes are staff-only because this app has no customer-facing authentication or route.
+
+## Queue actions, export, and demo data
+
+The queue starts with `visible_tickets(user)` and passes that queryset to the shared database-side filter/sort helper. Pagination is applied only for the HTML queue. Supervisors can submit selected ticket IDs to a POST-only, CSRF-protected bulk endpoint; the endpoint rechecks the role and the service processes each ticket in its own transaction, using the existing reassignment or lifecycle service. Results identify success/refusal for each selection. The queue's export link carries validated search/filter/sort parameters. A supervisor-only GET endpoint applies the same visibility and filter helper and streams all matching rows with `iterator()`, independent of queue pagination. CSV cells are escaped when a formula character follows whitespace or control characters.
+
+The `seed` management command runs within one outer transaction. It checks all existing demo accounts for inactive/wrong-role conflicts before creating data, reuses compatible accounts unchanged, and creates missing users with a local demo password. It identifies its twelve tickets only with nullable unique `Ticket.seed_key` values. Existing keyed tickets are preserved as-is; unkeyed legacy or user-created tickets are not adopted. New scenarios call ticket, lifecycle, reply, reassignment, collaborator, archive, restore, and acknowledgement services so SLA and history invariants are maintained.
+
+## Representative request: supervisor bulk reassignment
+
+The browser posts selected IDs and a target agent with a CSRF token. The view verifies an active supervisor and validates the form. The bulk service rejects oversized input, parses each identifier, obtains a visible active-queue row under a per-ticket transaction and row lock, then calls `reassign_ticket()`. That service validates the active agent, promotes an existing collaborator when applicable, updates the assignee, and records an immutable event atomically. One ticket's refusal does not roll back other ticket transactions. The result page displays per-ticket outcomes and returns to the queue with canonical filters.
 
 ## Ticket lifecycle and response clock
 
@@ -79,6 +100,6 @@ The queue query begins with `visible_tickets(user)` and then applies validated G
 
 ## Deployment and scope
 
-Local settings load PostgreSQL credentials and Django settings from environment variables (locally through ignored `.env`). `render.yaml` prepares a Render/Gunicorn service; Supabase PostgreSQL and Render have not been provisioned from the workspace. Bootstrap remains CDN-loaded.
+The application is configured as one same-origin Django service with WhiteNoise static-file handling; PostgreSQL is configured from `DATABASE_URL`, while secrets and hosts/origins come from the environment. Local settings load a private `.env`. `render.yaml` prepares a Render/Gunicorn service and expects a Supabase PostgreSQL URL. No remote database or Render service has been provisioned, and no live URL is available. Bootstrap and Chart.js are CDN-loaded.
 
-Sessions 1–4 cover the foundation, lifecycle/history, collaborator and reassignment controls, server-side queue search/filter/sort/pagination, SLA alerts, and dashboard. Bulk actions, CSV, and final deployment remain for Session 5. There is no customer login, email delivery, or public reply portal in this scope.
+Sessions 1–4 cover the foundation, lifecycle/history, collaborator and reassignment controls, server-side queue search/filter/sort/pagination, SLA alerts, and dashboard. Session 5 implementation adds bulk actions, CSV, and expanded demo data; docs and deployment/submission readiness are being completed. There is no customer login, email delivery, or public reply portal in this scope.

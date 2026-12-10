@@ -5,6 +5,8 @@ from tickets import views
 urlpatterns = [
     path("dashboard/", views.dashboard, name="dashboard"),
     path("alerts/", views.sla_alert_list, name="sla-alert-list"),
+    path("bulk/", views.ticket_bulk_action, name="ticket-bulk-action"),
+    path("export.csv", views.ticket_csv_export, name="ticket-csv-export"),
     path("<int:ticket_id>/sla/acknowledge/", views.sla_alert_acknowledge, name="sla-alert-acknowledge"),
     path("", views.ticket_list, name="ticket-list"),
     path("new/", views.ticket_create, name="ticket-create"),

@@ -1,13 +1,15 @@
+import csv
 from io import StringIO
 from datetime import timedelta, timezone as datetime_timezone
 from unittest.mock import patch
 
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.management.base import CommandError
 from django.db import DatabaseError, connection, transaction
 from django.core.management import call_command
-from django.http import Http404
-from django.test import TestCase
-from django.urls import reverse
+from django.http import Http404, QueryDict
+from django.test import Client, TestCase
+from django.urls import resolve, reverse
 from django.utils import timezone
 
 from accounts.models import User
@@ -38,6 +40,7 @@ from tickets.lifecycle import LEGAL_TRANSITIONS
 from tickets.history import ticket_timeline
 from tickets.forms import TicketQueueFilterForm
 from tickets.permissions import can_view_ticket
+from tickets.views import ticket_bulk_action
 
 
 class QueueAccessTests(TestCase):
@@ -118,6 +121,98 @@ class QueueAccessTests(TestCase):
         self.assertContains(response, "Timeline")
         self.assertContains(response, "Add reply or internal note")
 
+    def _csv_rows(self, response):
+        content = b"".join(response.streaming_content).decode("utf-8")
+        return list(csv.reader(StringIO(content)))
+
+    def test_supervisor_csv_contains_expected_columns_and_ticket_values(self):
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("ticket-csv-export"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "text/csv; charset=utf-8")
+        self.assertIn('attachment; filename="support-tickets.csv"', response["Content-Disposition"])
+        rows = self._csv_rows(response)
+        self.assertEqual(rows[0], [
+            "Ticket ID", "Subject", "Requester name", "Requester email", "Priority",
+            "Category", "Status", "Assignee", "Created timestamp", "Updated timestamp",
+        ])
+        own_row = next(row for row in rows[1:] if row[0] == str(self.own.pk))
+        self.assertEqual(own_row[1:8], [
+            "Own ticket", "Office requester", self.own.requester_email, "High", "Bug", "New", "Agent One",
+        ])
+        self.assertTrue(own_row[8])
+        self.assertTrue(own_row[9])
+        self.assertNotIn(str(self.archived.pk), [row[0] for row in rows[1:]])
+
+    def test_csv_uses_search_filters_and_exports_all_pages(self):
+        matching = [_create(self.supervisor, f"CSV match {index}") for index in range(27)]
+        nonmatching = _create(self.supervisor, "CSV match wrong category")
+        Ticket.objects.filter(pk=nonmatching.pk).update(category=Ticket.Category.BILLING)
+        _create(self.supervisor, "Different subject")
+        self.client.force_login(self.supervisor)
+        params = {
+            "q": "CSV match",
+            "status": Ticket.Status.NEW,
+            "priority": Ticket.Priority.HIGH,
+            "category": Ticket.Category.BUG,
+            "sort": "created_asc",
+            "page": "1",
+        }
+        queue = self.client.get(reverse("ticket-list"), params)
+        self.assertEqual(queue.status_code, 200)
+        response = self.client.get(reverse("ticket-csv-export"), params)
+        rows = self._csv_rows(response)
+
+        self.assertEqual(response.status_code, 200)
+        exported_ids = [int(row[0]) for row in rows[1:]]
+        queue_filtered_ids = list(
+            queue.context["page_obj"].paginator.object_list.values_list("pk", flat=True)
+        )
+        current_page_ids = {ticket.pk for ticket in queue.context["tickets"]}
+        self.assertEqual(queue.context["ticket_count"], len(matching))
+        self.assertEqual(len(current_page_ids), 25)
+        self.assertEqual(exported_ids, queue_filtered_ids)
+        self.assertEqual(set(exported_ids), {ticket.pk for ticket in matching})
+        self.assertTrue(set(exported_ids) - current_page_ids)
+
+    def test_agent_cannot_export_and_export_does_not_expand_ticket_scope(self):
+        self.client.force_login(self.agent_one)
+        response = self.client.get(reverse("ticket-csv-export"), {"assignee": self.agent_two.pk})
+
+        self.assertEqual(response.status_code, 403)
+        self.assertNotIn("text/csv", response.get("Content-Type", ""))
+
+    def test_csv_export_is_get_only(self):
+        self.client.force_login(self.supervisor)
+        response = self.client.post(reverse("ticket-csv-export"))
+        self.assertEqual(response.status_code, 405)
+
+    def test_csv_formula_prefixes_are_escaped_after_whitespace_and_controls(self):
+        dangerous_values = ["=1+1", "  +SUM(A1:A2)", "\t-1+2", "\r\n@evil()", "\x01=cmd"]
+        tickets = []
+        for value in dangerous_values:
+            ticket = _create(self.supervisor, value)
+            Ticket.objects.filter(pk=ticket.pk).update(requester_name=value, requester_email=value)
+            tickets.append(ticket)
+        self.client.force_login(self.supervisor)
+        response = self.client.get(reverse("ticket-csv-export"), {"q": ""})
+        rows_by_id = {int(row[0]): row for row in self._csv_rows(response)[1:]}
+
+        for ticket, value in zip(tickets, dangerous_values):
+            self.assertEqual(rows_by_id[ticket.pk][1], "'" + value)
+            self.assertEqual(rows_by_id[ticket.pk][2], "'" + value)
+            self.assertEqual(rows_by_id[ticket.pk][3], "'" + value)
+
+    def test_queue_exposes_filter_preserving_export_link_only_to_supervisors(self):
+        self.client.force_login(self.supervisor)
+        supervisor_response = self.client.get(reverse("ticket-list"), {"q": "Own", "sort": "created"})
+        self.assertContains(supervisor_response, "Export CSV")
+        self.assertContains(supervisor_response, 'href="/tickets/export.csv?q=Own&amp;sort=created"')
+        self.client.force_login(self.agent_one)
+        agent_response = self.client.get(reverse("ticket-list"))
+        self.assertNotContains(agent_response, "Export CSV")
+
 
 class TicketCreateTests(TestCase):
     def setUp(self):
@@ -183,22 +278,178 @@ class TicketCreateTests(TestCase):
 
 
 class SeedCommandTests(TestCase):
-    def test_seed_creates_demo_data_and_is_idempotent(self):
+    def test_existing_demo_user_fields_and_password_are_preserved(self):
+        supervisor = _user(
+            "supervisor@example.com",
+            User.Role.SUPERVISOR,
+            "Privately Renamed Supervisor",
+        )
+        supervisor.set_password("private-existing-password")
+        supervisor.save(update_fields=["password"])
+        before = (supervisor.full_name, supervisor.role, supervisor.is_active, supervisor.password)
+        output = StringIO()
+
+        call_command("seed", stdout=output)
+        supervisor.refresh_from_db()
+
+        self.assertEqual(
+            (supervisor.full_name, supervisor.role, supervisor.is_active, supervisor.password),
+            before,
+        )
+        self.assertTrue(supervisor.check_password("private-existing-password"))
+        self.assertIn("Reused supervisor@example.com unchanged", output.getvalue())
+        self.assertNotIn("Password for every demo account", output.getvalue())
+        self.assertNotIn("supervisor@example.com with demo password", output.getvalue())
+
+    def test_inactive_demo_account_conflict_stops_before_seed_mutations(self):
+        inactive = _user("supervisor@example.com", User.Role.SUPERVISOR, "Inactive supervisor")
+        inactive.is_active = False
+        inactive.save(update_fields=["is_active"])
+
+        with self.assertRaisesMessage(CommandError, "supervisor@example.com is inactive"):
+            call_command("seed", stdout=StringIO())
+
+        self.assertEqual(list(User.objects.values_list("pk", flat=True)), [inactive.pk])
+        self.assertFalse(Ticket.objects.exists())
+
+    def test_incompatible_demo_account_role_stops_before_seed_mutations(self):
+        existing = _user("supervisor@example.com", User.Role.AGENT, "Existing agent")
+
+        with self.assertRaisesMessage(CommandError, "expected supervisor"):
+            call_command("seed", stdout=StringIO())
+
+        self.assertEqual(list(User.objects.values_list("pk", flat=True)), [existing.pk])
+        self.assertFalse(Ticket.objects.exists())
+
+    def test_seed_like_ordinary_ticket_is_not_adopted_or_modified(self):
+        supervisor = _user("supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        ordinary = _create(supervisor, "VPN client warns before SLA breach")
+        ordinary.description = "An ordinary user-created ticket."
+        ordinary.save(update_fields=["description"])
+
         call_command("seed", stdout=StringIO())
 
-        self.assertEqual(User.objects.count(), 3)
-        self.assertEqual(User.objects.filter(role=User.Role.SUPERVISOR).count(), 1)
-        self.assertEqual(User.objects.filter(role=User.Role.AGENT).count(), 2)
-        self.assertEqual(Ticket.objects.count(), 5)
-        self.assertEqual(TicketCollaborator.objects.count(), 1)
-        archived = Ticket.objects.get(subject="Old keyboard request")
+        ordinary.refresh_from_db()
+        self.assertIsNone(ordinary.seed_key)
+        self.assertEqual(ordinary.description, "An ordinary user-created ticket.")
+        self.assertIsNone(ordinary.archived_at)
+        self.assertEqual(Ticket.objects.filter(subject=ordinary.subject).count(), 2)
+        self.assertEqual(Ticket.objects.filter(seed_key="warning-unacknowledged").count(), 1)
+
+    def test_seed_scenarios_are_consistent_and_reruns_preserve_state_without_duplicates(self):
+        call_command("seed", stdout=StringIO())
+        seeded = {ticket.seed_key: ticket for ticket in Ticket.objects.exclude(seed_key__isnull=True)}
+        expected_keys = {
+            "warning-unacknowledged", "breach-unacknowledged", "pending-customer",
+            "resolved-with-history", "closed-ticket", "reopened-new-cycle",
+            "inbound-reply-reopened", "archived-paused", "restored-ticket",
+            "collaborative-ticket", "reassigned-ticket", "warning-acknowledged",
+        }
+        self.assertEqual(set(seeded), expected_keys)
+        self.assertEqual({ticket.status for ticket in seeded.values()}, set(Ticket.Status.values))
+        self.assertEqual({ticket.priority for ticket in seeded.values()}, set(Ticket.Priority.values))
+        self.assertEqual({ticket.category for ticket in seeded.values()}, set(Ticket.Category.values))
+        self.assertIsNone(seeded["closed-ticket"].assignee_id)
+
+        archived = seeded["archived-paused"]
         self.assertIsNotNone(archived.archived_at)
+        self.assertIsNone(archived.sla_running_since)
+        self.assertTrue(TicketEvent.objects.filter(
+            ticket=archived,
+            event_type=TicketEvent.EventType.ARCHIVE,
+        ).exists())
+        pending = seeded["pending-customer"]
+        self.assertIsNone(pending.sla_running_since)
+        self.assertEqual(seeded["inbound-reply-reopened"].status, Ticket.Status.OPEN)
+        self.assertTrue(Reply.objects.filter(
+            ticket=seeded["inbound-reply-reopened"],
+            from_customer=True,
+            visibility=Reply.Visibility.CUSTOMER_VISIBLE,
+        ).exists())
+        self.assertTrue(Reply.objects.filter(
+            ticket=seeded["resolved-with-history"],
+            visibility=Reply.Visibility.INTERNAL,
+        ).exists())
+        self.assertTrue(Reply.objects.filter(
+            ticket=seeded["resolved-with-history"],
+            visibility=Reply.Visibility.CUSTOMER_VISIBLE,
+        ).exists())
+        self.assertTrue(TicketEvent.objects.filter(
+            ticket=seeded["resolved-with-history"],
+            event_type=TicketEvent.EventType.FIELD_CHANGE,
+        ).exists())
+        self.assertTrue(TicketEvent.objects.filter(
+            ticket=seeded["reassigned-ticket"],
+            event_type=TicketEvent.EventType.REASSIGNMENT,
+            old_assignee__email="agent.one@example.com",
+            new_assignee__email="agent.two@example.com",
+        ).exists())
+        self.assertEqual(seeded["reopened-new-cycle"].sla_cycle_number, 2)
+        self.assertEqual(seeded["reopened-new-cycle"].sla_cycles.count(), 2)
+        self.assertTrue(SlaAcknowledgement.objects.filter(
+            cycle__ticket=seeded["reopened-new-cycle"],
+            cycle__cycle_number=1,
+        ).exists())
+        self.assertFalse(SlaAcknowledgement.objects.filter(
+            cycle=seeded["reopened-new-cycle"].sla_cycle,
+        ).exists())
+        self.assertTrue(SlaAcknowledgement.objects.filter(
+            cycle=seeded["warning-acknowledged"].sla_cycle,
+        ).exists())
+        self.assertFalse(SlaAcknowledgement.objects.filter(
+            cycle=seeded["warning-unacknowledged"].sla_cycle,
+        ).exists())
+        self.assertFalse(SlaAcknowledgement.objects.filter(
+            cycle=seeded["breach-unacknowledged"].sla_cycle,
+        ).exists())
+        current_alerts = {
+            ticket.pk: ticket.alert_state
+            for ticket in active_alerts(User.objects.get(email="supervisor@example.com"), timezone.now())
+        }
+        self.assertEqual(current_alerts[seeded["warning-unacknowledged"].pk], "warning")
+        self.assertEqual(current_alerts[seeded["breach-unacknowledged"].pk], "breached")
+        self.assertNotIn(seeded["warning-acknowledged"].pk, current_alerts)
+        self.assertNotIn(archived.pk, current_alerts)
+        self.assertTrue(TicketCollaborator.objects.filter(
+            ticket=seeded["collaborative-ticket"],
+            user__email="agent.one@example.com",
+        ).exists())
+        self.assertTrue(TicketEvent.objects.filter(
+            ticket=seeded["restored-ticket"], event_type=TicketEvent.EventType.ARCHIVE,
+        ).exists())
+        self.assertTrue(TicketEvent.objects.filter(
+            ticket=seeded["restored-ticket"], event_type=TicketEvent.EventType.RESTORE,
+        ).exists())
 
+        warning = seeded["warning-unacknowledged"]
+        warning.subject = "Preserve supervisor edits on rerun"
+        warning.save(update_fields=["subject"])
+        snapshots = {
+            model: model.objects.count()
+            for model in (User, Ticket, Reply, TicketEvent, TicketCollaborator, SlaCycle, SlaAcknowledgement)
+        }
         call_command("seed", stdout=StringIO())
+        warning.refresh_from_db()
 
-        self.assertEqual(User.objects.count(), 3)
-        self.assertEqual(Ticket.objects.count(), 5)
-        self.assertEqual(TicketCollaborator.objects.count(), 1)
+        self.assertEqual(warning.subject, "Preserve supervisor edits on rerun")
+        self.assertEqual(
+            {model: model.objects.count() for model in snapshots},
+            snapshots,
+        )
+
+    def test_seed_failure_rolls_back_all_created_records(self):
+        with patch(
+            "tickets.management.commands.seed.add_reply",
+            side_effect=RuntimeError("simulated seed failure"),
+        ):
+            with self.assertRaisesMessage(RuntimeError, "simulated seed failure"):
+                call_command("seed", stdout=StringIO())
+
+        self.assertFalse(User.objects.exists())
+        self.assertFalse(Ticket.objects.exists())
+        self.assertFalse(SlaCycle.objects.exists())
+        self.assertFalse(Reply.objects.exists())
+        self.assertFalse(TicketEvent.objects.exists())
 
 
 class TicketLifecycleTests(TestCase):
@@ -579,6 +830,314 @@ class CollaboratorAndReassignmentTests(TestCase):
         self.assertTrue(TicketCollaborator.objects.filter(ticket=self.ticket, user=self.other_agent).exists())
         self.assertFalse(TicketEvent.objects.filter(ticket=self.ticket, event_type=TicketEvent.EventType.REASSIGNMENT).exists())
 
+
+class BulkTicketActionTests(TestCase):
+    def setUp(self):
+        self.supervisor = _user("bulk-supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.agent_one = _user("bulk-one@example.com", User.Role.AGENT, "Agent One")
+        self.agent_two = _user("bulk-two@example.com", User.Role.AGENT, "Agent Two")
+        self.first = _create(self.supervisor, "Bulk first", assignee=self.agent_one)
+        self.second = _create(self.supervisor, "Bulk second", assignee=None)
+
+    def test_supervisor_bulk_reassignment_updates_tickets_and_records_history(self):
+        self.client.force_login(self.supervisor)
+        response = self.client.post(
+            reverse("ticket-bulk-action"),
+            {
+                "action": "reassign",
+                "assignee": self.agent_two.pk,
+                "ticket_ids": [self.first.pk, self.second.pk],
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([row["success"] for row in response.context["results"]], [True, True])
+        self.first.refresh_from_db()
+        self.second.refresh_from_db()
+        self.assertEqual(self.first.assignee, self.agent_two)
+        self.assertEqual(self.second.assignee, self.agent_two)
+        events = list(
+            TicketEvent.objects.filter(event_type=TicketEvent.EventType.REASSIGNMENT)
+            .order_by("ticket_id")
+        )
+        self.assertEqual(len(events), 2)
+        self.assertEqual(
+            (events[0].old_assignee_id, events[0].new_assignee_id, events[0].actor_id),
+            (self.agent_one.pk, self.agent_two.pk, self.supervisor.pk),
+        )
+        self.assertEqual(
+            (events[1].old_assignee_id, events[1].new_assignee_id, events[1].actor_id),
+            (None, self.agent_two.pk, self.supervisor.pk),
+        )
+
+    def test_bulk_close_commits_legal_transition_and_reports_illegal_one(self):
+        transition_ticket(actor=self.agent_one, ticket_id=self.first.pk, to_status=Ticket.Status.OPEN)
+        transition_ticket(actor=self.agent_one, ticket_id=self.first.pk, to_status=Ticket.Status.RESOLVED)
+        self.client.force_login(self.supervisor)
+        response = self.client.post(
+            reverse("ticket-bulk-action"),
+            {"action": "close", "ticket_ids": [self.first.pk, self.second.pk]},
+        )
+
+        results = response.context["results"]
+        self.assertEqual([result["success"] for result in results], [True, False])
+        self.assertIn("cannot move", results[1]["message"])
+        self.first.refresh_from_db()
+        self.second.refresh_from_db()
+        self.assertEqual(self.first.status, Ticket.Status.CLOSED)
+        self.assertEqual(self.second.status, Ticket.Status.NEW)
+        self.assertTrue(
+            TicketEvent.objects.filter(
+                ticket=self.first,
+                event_type=TicketEvent.EventType.STATUS_CHANGE,
+                old_status=Ticket.Status.RESOLVED,
+                new_status=Ticket.Status.CLOSED,
+                actor=self.supervisor,
+            ).exists()
+        )
+        self.assertFalse(
+            TicketEvent.objects.filter(
+                ticket=self.second,
+                event_type=TicketEvent.EventType.STATUS_CHANGE,
+                new_status=Ticket.Status.CLOSED,
+            ).exists()
+        )
+
+    def test_agent_forged_bulk_post_is_rejected_without_mutation(self):
+        self.client.force_login(self.agent_one)
+        response = self.client.post(
+            reverse("ticket-bulk-action"),
+            {"action": "reassign", "assignee": self.agent_two.pk, "ticket_ids": [self.first.pk]},
+        )
+        self.assertEqual(response.status_code, 403)
+        self.first.refresh_from_db()
+        self.assertEqual(self.first.assignee, self.agent_one)
+        self.assertFalse(
+            TicketEvent.objects.filter(
+                ticket=self.first,
+                event_type=TicketEvent.EventType.REASSIGNMENT,
+            ).exists()
+        )
+
+    def test_invalid_and_inactive_reassignment_targets_are_reported_without_changes(self):
+        inactive = _user("bulk-inactive@example.com", User.Role.AGENT, "Inactive")
+        inactive.is_active = False
+        inactive.save(update_fields=["is_active"])
+        self.client.force_login(self.supervisor)
+
+        for target in (inactive.pk, self.supervisor.pk):
+            with self.subTest(target=target):
+                response = self.client.post(
+                    reverse("ticket-bulk-action"),
+                    {"action": "reassign", "assignee": target, "ticket_ids": [self.first.pk]},
+                )
+                result = response.context["results"][0]
+                self.assertFalse(result["success"])
+                self.assertIn("active agent", result["message"])
+                self.first.refresh_from_db()
+                self.assertEqual(self.first.assignee, self.agent_one)
+        self.assertFalse(TicketEvent.objects.filter(event_type=TicketEvent.EventType.REASSIGNMENT).exists())
+
+    def test_duplicate_malformed_archived_and_stale_ids_have_individual_results(self):
+        archived = _create(self.supervisor, "Bulk archived", assignee=self.agent_one)
+        archived.archived_at = timezone.now()
+        archived.save(update_fields=["archived_at", "updated_at"])
+        self.client.force_login(self.supervisor)
+        response = self.client.post(
+            reverse("ticket-bulk-action"),
+            {
+                "action": "reassign",
+                "assignee": self.agent_two.pk,
+                "ticket_ids": [
+                    self.first.pk,
+                    self.first.pk,
+                    "not-an-id",
+                    "99999999999999999999999999999999",
+                    archived.pk,
+                    999999,
+                ],
+            },
+        )
+
+        results = response.context["results"]
+        self.assertEqual(len(results), 6)
+        self.assertTrue(results[0]["success"])
+        self.assertFalse(results[1]["success"])
+        self.assertIn("more than once", results[1]["message"])
+        self.assertIn("Invalid", results[2]["message"])
+        self.assertIn("Invalid", results[3]["message"])
+        self.assertIn("unavailable", results[4]["message"])
+        self.assertIn("unavailable", results[5]["message"])
+        self.assertEqual(
+            TicketEvent.objects.filter(
+                ticket=self.first,
+                event_type=TicketEvent.EventType.REASSIGNMENT,
+            ).count(),
+            1,
+        )
+        self.assertFalse(TicketEvent.objects.filter(ticket=archived).exists())
+
+    def test_one_ticket_failure_rolls_back_only_that_ticket(self):
+        import tickets.bulk_actions as bulk_module
+
+        original = bulk_module.reassign_ticket
+
+        def mutate_then_fail(*, actor, ticket_id, new_assignee_id):
+            result = original(
+                actor=actor,
+                ticket_id=ticket_id,
+                new_assignee_id=new_assignee_id,
+            )
+            if ticket_id == self.first.pk:
+                raise ValidationError("Simulated failure after ticket mutation.")
+            return result
+
+        with patch("tickets.bulk_actions.reassign_ticket", side_effect=mutate_then_fail):
+            from tickets.bulk_actions import process_bulk_action
+
+            results = process_bulk_action(
+                actor=self.supervisor,
+                selected_ids=[str(self.first.pk), str(self.second.pk)],
+                action="reassign",
+                new_assignee_id=self.agent_two.pk,
+            )
+
+        self.first.refresh_from_db()
+        self.second.refresh_from_db()
+        self.assertFalse(results[0]["success"])
+        self.assertTrue(results[1]["success"])
+        self.assertEqual(self.first.assignee, self.agent_one)
+        self.assertEqual(self.second.assignee, self.agent_two)
+        self.assertFalse(
+            TicketEvent.objects.filter(
+                ticket=self.first,
+                event_type=TicketEvent.EventType.REASSIGNMENT,
+            ).exists()
+        )
+        self.assertTrue(
+            TicketEvent.objects.filter(
+                ticket=self.second,
+                event_type=TicketEvent.EventType.REASSIGNMENT,
+            ).exists()
+        )
+
+    def test_bulk_endpoint_is_post_only_and_selection_is_supervisor_only(self):
+        self.client.force_login(self.supervisor)
+        get_response = self.client.get(reverse("ticket-bulk-action"))
+        self.assertEqual(get_response.status_code, 405)
+        supervisor_queue = self.client.get(reverse("ticket-list"))
+        self.assertContains(supervisor_queue, 'name="ticket_ids"')
+
+        self.client.force_login(self.agent_one)
+        agent_queue = self.client.get(reverse("ticket-list"))
+        self.assertNotContains(agent_queue, 'name="ticket_ids"')
+
+    def test_bulk_action_url_resolves_and_queue_renders_for_both_roles(self):
+        bulk_url = reverse("ticket-bulk-action")
+        self.assertEqual(bulk_url, "/tickets/bulk/")
+        self.assertIs(resolve(bulk_url).func, ticket_bulk_action)
+
+        for user in (self.supervisor, self.agent_one):
+            with self.subTest(role=user.role):
+                self.client.force_login(user)
+                response = self.client.get(reverse("ticket-list"))
+                self.assertEqual(response.status_code, 200)
+
+    def test_invalid_action_returns_a_refusal_for_each_selected_ticket(self):
+        self.client.force_login(self.supervisor)
+        response = self.client.post(
+            reverse("ticket-bulk-action"),
+            {"action": "delete", "ticket_ids": [self.first.pk, self.second.pk]},
+        )
+        self.assertEqual(len(response.context["results"]), 2)
+        self.assertTrue(all(not result["success"] for result in response.context["results"]))
+        self.first.refresh_from_db()
+        self.assertEqual(self.first.assignee, self.agent_one)
+
+    def test_selection_over_current_page_limit_is_refused_without_mutations(self):
+        self.client.force_login(self.supervisor)
+        with patch("tickets.bulk_actions._visible_ticket") as subject_lookup:
+            response = self.client.post(
+                reverse("ticket-bulk-action"),
+                {
+                    "action": "reassign",
+                    "assignee": self.agent_two.pk,
+                    "ticket_ids": [self.first.pk] * 26,
+                },
+            )
+            subject_lookup.assert_not_called()
+        results = response.context["results"]
+        self.assertEqual(len(results), 26)
+        self.assertTrue(all(not result["success"] for result in results))
+        self.assertTrue(all("no more than 25" in result["message"] for result in results))
+        self.assertEqual(results[0]["identifier"], str(self.first.pk))
+        self.assertIsNone(results[0]["subject"])
+        self.first.refresh_from_db()
+        self.assertEqual(self.first.assignee, self.agent_one)
+        self.assertFalse(TicketEvent.objects.filter(event_type=TicketEvent.EventType.REASSIGNMENT).exists())
+
+    def test_bulk_post_requires_csrf_token(self):
+        client = Client(enforce_csrf_checks=True)
+        client.force_login(self.supervisor)
+        url = reverse("ticket-bulk-action")
+        payload = {
+            "action": "reassign",
+            "assignee": self.agent_two.pk,
+            "ticket_ids": [self.first.pk],
+        }
+        rejected = client.post(url, payload)
+        self.assertEqual(rejected.status_code, 403)
+
+        queue = client.get(reverse("ticket-list"))
+        self.assertEqual(queue.status_code, 200)
+        token = client.cookies["csrftoken"].value
+        accepted = client.post(url, {**payload, "csrfmiddlewaretoken": token})
+        self.assertEqual(accepted.status_code, 200)
+        self.assertTrue(accepted.context["results"][0]["success"])
+
+    def test_back_link_preserves_valid_queue_state_and_drops_untrusted_parameters(self):
+        for index in range(25):
+            _create(self.supervisor, f"Bulk return page {index:02}", assignee=self.agent_one)
+        self.client.force_login(self.supervisor)
+        queue_response = self.client.get(
+            reverse("ticket-list"),
+            {
+                "q": "Bulk",
+                "status": Ticket.Status.NEW,
+                "priority": Ticket.Priority.HIGH,
+                "category": Ticket.Category.BUG,
+                "assignee": self.agent_one.pk,
+                "sort": "priority",
+                "page": "2",
+                "next": "https://attacker.invalid/",
+            },
+        )
+        self.assertEqual(queue_response.context["page_obj"].number, 2)
+        self.assertContains(queue_response, 'name="return_query"')
+        current_ticket = queue_response.context["tickets"][0]
+
+        result_response = self.client.post(
+            reverse("ticket-bulk-action"),
+            {
+                "action": "invalid-action",
+                "ticket_ids": [current_ticket.pk],
+                "return_query": queue_response.context["bulk_return_query"],
+            },
+        )
+        returned_params = QueryDict(result_response.context["return_query"])
+        self.assertEqual(
+            set(returned_params),
+            {"q", "status", "priority", "category", "assignee", "sort", "page"},
+        )
+        self.assertEqual(returned_params["q"], "Bulk")
+        self.assertEqual(returned_params["status"], Ticket.Status.NEW)
+        self.assertEqual(returned_params["priority"], Ticket.Priority.HIGH)
+        self.assertEqual(returned_params["category"], Ticket.Category.BUG)
+        self.assertEqual(returned_params["assignee"], str(self.agent_one.pk))
+        self.assertEqual(returned_params["sort"], "priority")
+        self.assertEqual(returned_params["page"], "2")
+        self.assertNotIn("next", returned_params)
+        self.assertContains(result_response, "Back to tickets")
 
 class TicketQueueQueryTests(TestCase):
     def setUp(self):
@@ -1088,6 +1647,134 @@ class DashboardTests(TestCase):
         ticket.sla_elapsed_seconds = elapsed
         ticket.sla_running_since = None
         ticket.save(update_fields=["sla_elapsed_seconds", "sla_running_since", "updated_at"])
+
+
+class DashboardKpiQueueFilterTests(TestCase):
+    def setUp(self):
+        self.NOW = timezone.now()
+        self.supervisor = _user("kpi-supervisor@example.com", User.Role.SUPERVISOR, "Supervisor")
+        self.agent = _user("kpi-agent@example.com", User.Role.AGENT, "Agent")
+        self.other_agent = _user("kpi-other@example.com", User.Role.AGENT, "Other agent")
+
+        self.open_assigned = _create(self.supervisor, "Open assigned", self.agent)
+        self.open_shared = _create(self.supervisor, "Open shared", self.other_agent)
+        self.open_shared.status = Ticket.Status.OPEN
+        self.open_shared.save(update_fields=["status", "updated_at"])
+        TicketCollaborator.objects.create(
+            ticket=self.open_shared,
+            user=self.agent,
+            added_by=self.supervisor,
+        )
+        self.open_private = _create(self.supervisor, "Open private", self.other_agent)
+
+        self.pending_assigned = self._ticket("Pending assigned", self.agent, Ticket.Status.PENDING)
+        self.pending_private = self._ticket("Pending private", self.other_agent, Ticket.Status.PENDING)
+
+        self.resolved_assigned = self._ticket("Resolved assigned now closed", self.agent, Ticket.Status.CLOSED)
+        self.resolved_shared = self._ticket("Resolved shared now closed", self.other_agent, Ticket.Status.CLOSED)
+        TicketCollaborator.objects.create(
+            ticket=self.resolved_shared,
+            user=self.agent,
+            added_by=self.supervisor,
+        )
+        self.resolved_private = self._ticket("Resolved private now closed", self.other_agent, Ticket.Status.CLOSED)
+        week_start = self.NOW.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=self.NOW.weekday())
+        for ticket in (self.resolved_assigned, self.resolved_shared, self.resolved_private):
+            self._resolved_event(ticket, week_start + timedelta(hours=1))
+        self._resolved_event(self.resolved_assigned, week_start + timedelta(hours=2))
+
+        for ticket in (self.open_assigned, self.open_shared, self.open_private):
+            self._set_breached(ticket)
+        acknowledge_sla_alert(actor=self.supervisor, ticket_id=self.open_assigned.pk)
+        self.pending_breach = self._ticket("Pending breach", self.agent, Ticket.Status.PENDING)
+        self._set_breached(self.pending_breach)
+        self.archived_breach = _create(self.supervisor, "Archived breach", self.agent)
+        self._set_breached(self.archived_breach)
+        self.archived_breach.archived_at = self.NOW
+        self.archived_breach.save(update_fields=["archived_at", "updated_at"])
+
+    def _ticket(self, subject, assignee, status):
+        ticket = _create(self.supervisor, subject, assignee)
+        ticket.status = status
+        ticket.save(update_fields=["status", "updated_at"])
+        return ticket
+
+    def _resolved_event(self, ticket, created_at):
+        with patch("django.utils.timezone.now", return_value=created_at):
+            TicketEvent.objects.create(
+                ticket=ticket,
+                actor=self.supervisor,
+                event_type=TicketEvent.EventType.STATUS_CHANGE,
+                old_status=Ticket.Status.OPEN,
+                new_status=Ticket.Status.RESOLVED,
+            )
+
+    def _set_breached(self, ticket):
+        ticket.sla_elapsed_seconds = ticket.sla_target_seconds
+        ticket.sla_running_since = None
+        ticket.save(update_fields=["sla_elapsed_seconds", "sla_running_since", "updated_at"])
+
+    def _queue_ids(self, user, scope):
+        self.client.force_login(user)
+        response = self.client.get(reverse("ticket-list"), {"dashboard_scope": scope})
+        self.assertEqual(response.status_code, 200)
+        return set(response.context["page_obj"].object_list.values_list("pk", flat=True)), response
+
+    def test_each_dashboard_scope_matches_metric_for_supervisors_and_agents(self):
+        expected = {
+            "open": (
+                {self.open_assigned.pk, self.open_shared.pk, self.open_private.pk},
+                {self.open_assigned.pk, self.open_shared.pk},
+            ),
+            "pending": (
+                {self.pending_assigned.pk, self.pending_private.pk, self.pending_breach.pk},
+                {self.pending_assigned.pk, self.pending_breach.pk},
+            ),
+            "resolved_this_week": (
+                {self.resolved_assigned.pk, self.resolved_shared.pk, self.resolved_private.pk},
+                {self.resolved_assigned.pk, self.resolved_shared.pk},
+            ),
+            "breached": (
+                {self.open_assigned.pk, self.open_shared.pk, self.open_private.pk},
+                {self.open_assigned.pk, self.open_shared.pk},
+            ),
+        }
+        for scope, (supervisor_ids, agent_ids) in expected.items():
+            with self.subTest(scope=scope, role="supervisor"):
+                actual, _response = self._queue_ids(self.supervisor, scope)
+                self.assertEqual(actual, supervisor_ids)
+            with self.subTest(scope=scope, role="agent"):
+                actual, _response = self._queue_ids(self.agent, scope)
+                self.assertEqual(actual, agent_ids)
+
+    def test_dashboard_links_are_available_to_both_roles(self):
+        for user in (self.supervisor, self.agent):
+            with self.subTest(role=user.role):
+                self.client.force_login(user)
+                response = self.client.get(reverse("dashboard"))
+                self.assertEqual(response.status_code, 200)
+                for scope in ("open", "pending", "resolved_this_week", "breached"):
+                    self.assertContains(response, f'?dashboard_scope={scope}')
+
+    def test_dashboard_scope_is_preserved_with_queue_filters_csv_and_bulk_return(self):
+        self.client.force_login(self.supervisor)
+        params = {
+            "dashboard_scope": "resolved_this_week",
+            "priority": Ticket.Priority.HIGH,
+            "sort": "created",
+            "q": "Resolved",
+        }
+        response = self.client.get(reverse("ticket-list"), params)
+        self.assertEqual(response.status_code, 200)
+        ids = set(response.context["page_obj"].object_list.values_list("pk", flat=True))
+        self.assertEqual(ids, {self.resolved_assigned.pk, self.resolved_shared.pk, self.resolved_private.pk})
+        for key in ("pagination_query", "csv_export_query", "bulk_return_query"):
+            with self.subTest(query=key):
+                query = QueryDict(response.context[key])
+                self.assertEqual(query["dashboard_scope"], "resolved_this_week")
+                self.assertEqual(query["priority"], Ticket.Priority.HIGH)
+                self.assertEqual(query["sort"], "created")
+                self.assertEqual(query["q"], "Resolved")
 def _user(email, role, full_name):
     return User.objects.create_user(
         email=email,

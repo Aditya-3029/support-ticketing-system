@@ -1,3 +1,69 @@
+# Support Ticketing System
+
+## Project overview
+
+A server-rendered Django support queue for agents and supervisors. The application uses Django 5, PostgreSQL, Django sessions, Django templates, and vanilla JavaScript. The public repository is [Aditya-3029/support-ticketing-system](https://github.com/Aditya-3029/support-ticketing-system). A hosted deployment has not yet been provisioned.
+
+### Implemented features
+
+- Email/password login with supervisor and agent roles; server-side role and ticket-scope checks.
+- Ticket create/edit, assignment, collaborators, replies, legal lifecycle transitions, archive/restore, and a chronological immutable history timeline.
+- SLA pause/resume, request-time warning/breach alerts, per-cycle acknowledgement, and a role-scoped dashboard with an eight-week Chart.js chart.
+- Server-side queue search, filters, safe sorting, and pagination.
+- Supervisor-only bulk reassignment and bulk close with an individual result per selected ticket; closure uses the existing transition rules.
+- Supervisor-only filtered CSV export with formula-injection escaping.
+- Repeatable demo seed data using stable `seed_key` identifiers. Existing demo accounts are reused without resetting their fields; pre-existing unkeyed tickets are left alone.
+
+### Architecture at a glance
+
+Views and forms handle HTTP input and authentication. Permission/query helpers scope records. Transactional services apply ticket and SLA rules, write history, and preserve consistency. PostgreSQL stores records, enforces constraints, and prevents updates/deletes to replies and ticket events. See [docs/architecture.md](docs/architecture.md) and [docs/schema.md](docs/schema.md).
+
+## Local setup (Windows PowerShell)
+
+1. Install Python 3.11+ and PostgreSQL 16+, then create a local PostgreSQL role and database. The example URL expects database `support_ticketing`; configure the role and password that exist on your machine.
+2. From the repository root, create and activate a virtual environment and install requirements:
+
+   ```powershell
+   py -m venv venv
+   .\venv\Scripts\Activate.ps1
+   python -m pip install -r requirements.txt
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   ```
+
+3. If `.env` already exists, leave it in place. Otherwise copy `.env.example` to `.env`. Edit `.env` locally: replace the `SECRET_KEY` placeholder and set `DATABASE_URL` to your PostgreSQL credentials. Keep `.env` private and out of Git. Set `ALLOWED_HOSTS` and `CSRF_TRUSTED_ORIGINS` for local addresses if they differ from the example.
+4. Apply migrations, create demo data, then start the development server:
+
+   ```powershell
+   python manage.py migrate
+   python manage.py seed
+   python manage.py runserver 127.0.0.1:8000
+   ```
+
+   Open <http://127.0.0.1:8000/>. If PostgreSQL does not allow Django to create its test database, create `test_support_ticketing` owned by the configured role before using `--keepdb`.
+
+### Local demo login
+
+On a fresh local database, the seed command creates missing accounts with `demo-pass-123` and reports that password only when it creates an account. The demo emails are `supervisor@example.com`, `agent.one@example.com`, and `agent.two@example.com`. If an account already exists, its password is deliberately not reset, so this password is not guaranteed for reused accounts. These are local demo credentials only; do not use them in production.
+
+### Tests and checks
+
+Run against the configured PostgreSQL database:
+
+```powershell
+python manage.py test --keepdb --verbosity 2
+python manage.py check
+python manage.py makemigrations --check --dry-run
+git diff --check
+```
+
+The latest full run reported 110 passing PostgreSQL tests. The test suite uses its own Django test database.
+
+## Deployment status
+
+`render.yaml` prepares a Render Python/Gunicorn service using Supabase PostgreSQL, environment-provided `DATABASE_URL`, `SECRET_KEY`, `ALLOWED_HOSTS`, and `CSRF_TRUSTED_ORIGINS`, plus `collectstatic` and migrations in the build command. The Supabase project and Render service still need to be created and configured. No live URL is available yet; deployment details are tracked in [SUBMISSION.md](SUBMISSION.md).
+
+---
+
 # Assignment 04 — Support Ticketing
 
 ## The scenario

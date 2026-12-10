@@ -3,10 +3,10 @@
 {% block content %}
 <h1 class="h3 mb-3">Support dashboard</h1>
 <div class="row g-3 mb-4">
-  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Open tickets</div><div class="display-6">{{ open_count }}</div><div class="small text-secondary">New and Open</div></div></div></div>
-  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Pending on customer</div><div class="display-6">{{ pending_count }}</div></div></div></div>
-  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Resolved this week</div><div class="display-6">{{ resolved_this_week }}</div><div class="small text-secondary">Distinct tickets moved to Resolved</div></div></div></div>
-  <div class="col-sm-6 col-xl-3"><div class="card h-100"><div class="card-body"><div class="text-secondary">Currently breached</div><div class="display-6 text-danger">{{ breach_count }}</div><div class="small text-secondary">New/Open; includes acknowledged tickets</div></div></div></div>
+  <div class="col-sm-6 col-xl-3"><a class="card stat-card stat-card-link h-100" href="{% url 'ticket-list' %}?dashboard_scope=open" aria-label="View New and Open tickets"><div class="card-body"><div class="text-secondary">Open tickets</div><div class="display-6">{{ open_count }}</div><div class="small text-secondary">New and Open · View tickets →</div></div></a></div>
+  <div class="col-sm-6 col-xl-3"><a class="card stat-card stat-card-link h-100" href="{% url 'ticket-list' %}?dashboard_scope=pending" aria-label="View tickets pending on the customer"><div class="card-body"><div class="text-secondary">Pending on customer</div><div class="display-6">{{ pending_count }}</div><div class="small text-secondary">View tickets →</div></div></a></div>
+  <div class="col-sm-6 col-xl-3"><a class="card stat-card stat-card-link h-100" href="{% url 'ticket-list' %}?dashboard_scope=resolved_this_week" aria-label="View tickets resolved this UTC week"><div class="card-body"><div class="text-secondary">Resolved this week</div><div class="display-6">{{ resolved_this_week }}</div><div class="small text-secondary">Distinct tickets moved to Resolved · View tickets →</div></div></a></div>
+  <div class="col-sm-6 col-xl-3"><a class="card stat-card stat-card-link h-100" href="{% url 'ticket-list' %}?dashboard_scope=breached" aria-label="View currently breached tickets"><div class="card-body"><div class="text-secondary">Currently breached</div><div class="display-6 text-danger">{{ breach_count }}</div><div class="small text-secondary">New/Open; includes acknowledged tickets · View tickets →</div></div></a></div>
 </div>
 <div class="row g-4">
   <div class="col-lg-6">

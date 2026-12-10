@@ -331,3 +331,37 @@ Implemented supervisor-only collaborator controls, transactional reassignment wi
 Added `SlaAcknowledgement` with a one-to-one cycle constraint in migration `tickets.0004_slaacknowledgement`. Request-time PostgreSQL annotations compute active warning/breach state; the alert page, acknowledgement POST, and navigation badge use the existing ticket scope. The dashboard aggregates role-scoped headline/status/workload data in PostgreSQL and groups immutable resolution events into eight UTC weeks rendered with Chart.js. Pending and archived tickets are excluded from active alerts; archived historical resolution events can remain in the chart for tickets in the viewer's assignment/collaboration scope. No worker or new Python dependency was added.
 
 Verification: full PostgreSQL suite passed (84 tests); `manage.py check` passed; `makemigrations --check --dry-run` reported no changes; `git diff --check` passed. Session 4 remains uncommitted and Session 5 has not started.
+
+## Session 5 — Bulk actions, CSV, seed data, and submission readiness
+
+The following records the actual Session 5 requests and follow-ups in chronological order. These summaries preserve the requirements and restrictions without presenting paraphrases as verbatim prompts.
+
+### Step 1 — Bulk actions
+
+The user requested supervisor-only bulk reassignment and bulk close, per-ticket success/refusal outcomes, independent atomic processing, lifecycle and reassignment service reuse, safe handling of duplicate/malformed/archived/inaccessible/stale IDs, immutable history, POST/CSRF protection, and full PostgreSQL verification. CSV, seed changes, deployment, documentation changes, and Git operations were out of scope for that step.
+
+Follow-ups requested (a) refusing selections over 25 without per-ticket lookups while preserving a result for each input and safely carrying allow-listed queue parameters; (b) diagnosis and correction of the `ticket-bulk-action` URL reverse mismatch with URL-resolution and rendering tests; and (c) a read-only review of the implementation and its fixes.
+
+### Step 2 — CSV export
+
+The user requested a supervisor-only GET export that reuses `filter_ticket_queue`, includes every filtered record irrespective of pagination, preserves role visibility, exports the specified ticket fields, safely handles CSV formula injection even after whitespace/control prefixes, and preserves validated filters in the export URL. Tests were requested for permissions, filtering, pagination independence, values/columns, injection, and HTTP method behavior.
+
+A follow-up requested a direct queue/export parity test using the same search, filter, and sort parameters and confirming rows beyond the current page are included.
+
+### Step 3 — Safe seed data
+
+The user requested safe reuse of existing demo accounts without resetting their fields, preflight conflict validation, nullable unique stable `seed_key` ownership, no subject-based adoption, representative data created through existing services, atomic reruns, no duplicate related records, and rollback/invariant tests. Legacy unkeyed tickets were to remain untouched.
+
+A subsequent read-only review called out partial pre-existing seed records and conflicting keys as edge cases. Manual verification was then requested against local PostgreSQL, including two seed runs, before/after counts, legacy-ticket preservation, the full test suite, and Django checks. The verified run reported five legacy unkeyed tickets unchanged.
+
+### Step 4 — Documentation and submission readiness
+
+The user requested accurate README and required-doc updates, real repository URL inclusion, a submission checklist, honest local demo credential wording, and explicit outstanding Render/Supabase deployment details. The user prohibited invented deployment URLs or credentials and requested no deployment, application-code edits, or Git operations during that documentation step.
+
+### Frontend integration and dashboard queue links
+
+The user later requested a separate light-theme frontend integration from `Updated-Project.zip`, in staged steps: static CSS/JavaScript and badge components, then the base layout, then the login page. Each request limited files and preserved backend URL names and authentication behavior. The user subsequently requested clickable dashboard KPI cards whose links apply matching server-side, role-scoped queue filters without changing dashboard metric calculations. The Streamlit prototype request was explicitly cancelled and its directory removed before this integration.
+
+### Latest verification state
+
+The latest complete PostgreSQL suite passed 110 tests. `manage.py check`, `makemigrations --check --dry-run`, and `git diff --check` passed. The seed command was run twice without duplicate seed-owned records; deployment has not been performed. The current implementation and documentation are uncommitted pending review.

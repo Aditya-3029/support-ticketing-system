@@ -1,45 +1,34 @@
 # Plan
 
-The implementation follows the approved five-session roadmap. Sessions 1–3 are committed and pushed; Session 4 is implemented and uncommitted for review. Session 5 has not started.
+The approved roadmap allocated about 12 hours across five sessions. Actual elapsed time was not reliably recorded; the estimates below are planning estimates, not claimed actual durations. Work proceeded from data and authentication foundations through lifecycle, access controls, alerts, and final queue operations.
 
-| Session | Estimate | Scope | Status |
+| Session | Estimate | Scope | Status and verification |
 |---|---:|---|---|
-| 1 | 2.5 h | Django/PostgreSQL foundation, custom user, sessions, ticket/collaborator schema, create ticket, scoped queue, seed, auth tests, deployment preparation | Complete; PostgreSQL 16.16, 23 tests passed |
-| 2 | 2.5 h | Ticket detail/edit/archive, replies, transitions, SLA lifecycle, immutable history | Complete; full suite passed with 42 tests |
-| 3 | 2.5 h | Supervisor collaborator management/reassignment, scoped search/filters/sort/pagination | Complete; full suite passed with 64 tests |
-| 4 | 2.5 h | SLA alerts/acknowledgement, dashboard and chart | Implemented; 84 full-suite PostgreSQL tests passed; awaiting review |
-| 5 | 2 h | Bulk actions, CSV, representative seed data, final docs, deployment and submission | Not started |
+| 1 | 2.5 h | Django/PostgreSQL foundation, custom user, sessions, ticket/collaborator schema, ticket creation, scoped queue, starter seed, auth tests, deployment preparation | Complete; PostgreSQL 16.16; 23 tests passed; checks passed |
+| 2 | 2.5 h | Ticket detail/edit/archive, replies, transitions, SLA lifecycle, immutable history | Complete; 42 tests passed; checks passed |
+| 3 | 2.5 h | Supervisor collaborator management/reassignment; scoped search, filters, sorting, pagination | Complete; 64 tests passed; checks passed; manually reviewed and verified |
+| 4 | 2.5 h | SLA alerts/acknowledgement, dashboard and Chart.js chart | Complete; 84 tests passed at session close; checks passed; reviewed and manually verified |
+| 5 | 2 h | Bulk actions, CSV, representative seed data, final docs, deployment and submission | Bulk, CSV, seed, and documentation implemented/reviewed; manual checks and 110 tests passed; migrations/checks passed. Deployment remains outstanding. |
 
-## Session 1 actuals
+## Session actuals and order
 
-- Estimated: 2.5 hours; actual elapsed time was not reliably measured.
-- PostgreSQL 16.16 role `support` and database `support_ticketing`; migrations applied; Django checks passed; 23 tests passed using `--keepdb`.
-- A pre-existing Django scaffold was validated and completed.
+- **Session 1:** Completed the existing Django scaffold, PostgreSQL configuration, email login/roles, ticket creation, scoped queue, initial seed, and auth tests. PostgreSQL setup required configuring the local role, database, and test database. The final suite passed 23 tests.
+- **Session 2:** Extended the existing ticket detail route. Added edits, replies, transitions, archive/restore, SLA clock integration, append-only event history, and PostgreSQL triggers. The full suite passed 42 tests.
+- **Session 3:** Added supervisor-only collaborator changes and reassignment, then SQL-backed role-scoped search/filter/sort/pagination. The assignee filter was corrected to include active staff and inactive users who still own tickets. The full suite passed 64 tests.
+- **Session 4:** Added request-time alert evaluation, cycle acknowledgements, dashboard aggregates and the eight-week UTC Chart.js chart. The full suite passed 84 tests.
+- **Session 5:** Added independently transactional bulk reassignment/close, filtered CSV export, and safe/idempotent seed data with stable ticket keys. Migration `tickets.0005_ticket_seed_key` was applied locally. The seed ran twice; counts remained 3 users, 17 total tickets (12 keyed), 3 seeded replies, 23 seeded events, 1 seeded collaborator, 13 seeded SLA cycles, and 2 acknowledgements. Five legacy unkeyed tickets remained unchanged. The latest complete suite passed 110 tests.
 
-## Session 2 actuals
+## Verification record
 
-- Estimated: 2.5 hours; actual elapsed time was not reliably measured.
-- Extended the existing detail route; implemented ticket editing, replies, transitions, archive/restore, SLA pause/resume, and immutable history with PostgreSQL triggers.
-- Full suite passed with 42 tests. Django system and migration checks passed.
-- Commit `06a057cdcf877be8aca508ef15506bf69dada806` (`feat: complete session 2 ticket lifecycle and history`) is pushed to `origin/main`.
+Latest Session 5 verification used the configured local PostgreSQL database:
 
-## Session 3 actuals
+- `python manage.py test --keepdb --verbosity 2`: 110 tests passed.
+- `python manage.py check`: passed.
+- `python manage.py makemigrations --check --dry-run`: no changes detected.
+- `git diff --check`: passed.
 
-- Estimated: 2.5 hours; actual elapsed time was not reliably measured.
-- Added supervisor-only collaborator management and reassignment. Reassignment promotes an existing collaborator by deleting that junction row, updating the assignee, and inserting an immutable event in one transaction.
-- Extended the ticket queue with SQL-side search across subject, description and requester fields; status, priority, category and assignee filters; allow-listed sort modes; explicit urgent/high/normal/low priority order; and 25-row pagination that preserves other query parameters. The visibility-scoped queryset is always the base.
-- No schema migration or dependency was needed; existing collaborator and event schema supports the feature.
-- Full PostgreSQL suite: 64 tests passed. `manage.py check` passed; `makemigrations --check --dry-run` reported no changes; `git diff --check` passed.
-- Commit `bab812a335385f1166e8c12da7692a37b0bec882` is pushed to `origin/main`. Sessions 4–5 were outside that session's implementation.
+The test runner reports a harmless warning when the local `staticfiles` directory does not yet exist; production build configuration runs `collectstatic`.
 
-## Session 4 actuals
+## Git and remaining work
 
-- Estimated: 2.5 hours; actual elapsed time was not reliably measured.
-- Added request-time warning/breach evaluation, cycle-scoped acknowledgements, alert list and navigation badge, role-scoped dashboard aggregates, and an eight-week UTC Chart.js resolution chart.
-- Added migration `tickets.0004_slaacknowledgement`; no background worker or new Python dependency was added.
-- Full PostgreSQL suite: 84 tests passed. `manage.py check` passed; `makemigrations --check --dry-run` reported no changes; `git diff --check` passed.
-- Session 4 remains uncommitted. Session 5 has not started.
-
-## Git status
-
-Sessions 1–3 are committed and pushed. Session 4 changes remain in the working tree for review; no Session 4 commit or remote operation was performed.
+Sessions 1–4 are committed and pushed to `main`. Session 5 and the UI integration changes are uncommitted. Free-tier deployment, production environment configuration, live URL, and final hosted-account credential validation remain to be completed. No deployment duration or application time total is claimed because elapsed time was not tracked reliably.

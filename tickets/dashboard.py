@@ -20,6 +20,13 @@ def _week_start(now):
     return midnight - timedelta(days=midnight.weekday())
 
 
+def utc_week_bounds(now):
+    """Return the dashboard's current Monday-to-Monday UTC week bounds."""
+
+    start = _week_start(now)
+    return start, start + timedelta(days=7)
+
+
 def _all_ticket_scope(user):
     queryset = Ticket.objects.all()
     if user.role == User.Role.SUPERVISOR:
@@ -52,8 +59,7 @@ def dashboard_data(user, now):
     if not any(row["assignee_id"] is None for row in workload):
         workload.append({"assignee_id": None, "name": "Unassigned", "total": 0})
 
-    week_start = _week_start(now)
-    next_week = week_start + timedelta(days=7)
+    week_start, next_week = utc_week_bounds(now)
     resolved_this_week = (
         TicketEvent.objects.filter(
             ticket__in=active,

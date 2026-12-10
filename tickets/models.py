@@ -25,6 +25,7 @@ class Ticket(models.Model):
         CLOSED = "closed", "Closed"
 
     subject = models.CharField(max_length=200)
+    seed_key = models.CharField(max_length=64, null=True, blank=True, unique=True)
     description = models.TextField()
     requester_name = models.CharField(max_length=200)
     requester_email = CIEmailField(max_length=254)

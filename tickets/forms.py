@@ -159,6 +159,14 @@ class TicketReassignForm(forms.Form):
 
 
 class TicketQueueFilterForm(forms.Form):
+    DASHBOARD_SCOPE_CHOICES = (
+        ("", "All dashboard scopes"),
+        ("open", "Dashboard: New and Open"),
+        ("pending", "Dashboard: Pending"),
+        ("resolved_this_week", "Dashboard: Resolved this week"),
+        ("breached", "Dashboard: Currently breached"),
+    )
+
     SORT_CHOICES = (
         ("updated", "Recently updated"),
         ("updated_asc", "Least recently updated"),
@@ -203,9 +211,45 @@ class TicketQueueFilterForm(forms.Form):
         initial="updated",
         widget=forms.Select(attrs={"class": "form-select"}),
     )
+    dashboard_scope = forms.ChoiceField(
+        required=False,
+        choices=DASHBOARD_SCOPE_CHOICES,
+        label="Dashboard metric",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.fields["assignee"].queryset = User.objects.filter(
             Q(is_active=True) | Q(assigned_tickets__isnull=False)
         ).distinct().order_by("full_name", "email")
+
+
+class BulkTicketActionForm(forms.Form):
+    action = forms.ChoiceField(
+        choices=(
+            ("reassign", "Reassign selected tickets"),
+            ("close", "Close selected tickets"),
+        ),
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+    assignee = ActiveUserChoiceField(
+        queryset=User.objects.none(),
+        required=False,
+        label="Reassignment target",
+        empty_label="Choose an active agent",
+        widget=forms.Select(attrs={"class": "form-select"}),
+    )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["assignee"].queryset = User.objects.filter(
+            role=User.Role.AGENT,
+            is_active=True,
+        ).order_by("full_name", "email")
+
+    def clean(self):
+        cleaned = super().clean()
+        if cleaned.get("action") == "reassign" and not cleaned.get("assignee"):
+            self.add_error("assignee", "Choose an active agent for reassignment.")
+        return cleaned

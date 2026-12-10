@@ -66,3 +66,16 @@ No implementation decision has been reversed in Session 1. The README requires d
 - The dashboard is available to both roles and uses the existing role scope. Current status, workload, headline, and breach metrics exclude archived tickets. Open is New + Open; workload is New/Open/Pending and includes Unassigned.
 - Resolved this week counts distinct non-archived tickets with a transition into Resolved in the current Monday-to-Monday UTC week, even if now Closed. The eight-week chart counts distinct tickets per UTC week with a transition into Resolved, includes zero-value weeks, and can include archived tickets still visible under the viewer's assignment/collaboration scope.
 - Chart.js is loaded from the CDN in the dashboard template; no package dependency was added. Session 5 bulk actions and CSV remain out of scope.
+
+## Session 5 implementation decisions
+
+- **Independent transactions for bulk operations.** Each selected ticket is handled separately through the existing reassignment or lifecycle service. A refusal or rollback for one row does not discard successful actions on other tickets, and each result reports its own outcome.
+- **Reuse queue semantics for export.** CSV export starts from the same role-scoped queryset and validated filtering/sorting helper as the HTML queue. It does not apply pagination, so the download covers the entire current filtered result. Rows are streamed with queryset iteration to avoid materializing the full result set.
+- **Escape spreadsheet formulas at cell boundaries.** CSV cells whose first meaningful character is `=`, `+`, `-`, or `@` are prefixed with an apostrophe after ignoring whitespace and Unicode control/format characters. CSV quoting remains the standard library writer's responsibility.
+- **Use explicit seed ownership keys.** A nullable unique `Ticket.seed_key` identifies only command-owned examples. Subject matching was rejected because a normal user's ticket could collide. Existing unkeyed/legacy tickets remain untouched; an existing keyed ticket is preserved on rerun.
+- **Treat demo identities as shared local data.** Missing demo accounts are created with documented local defaults. Existing compatible accounts are reused unchanged; inactive or wrong-role accounts stop the command before seed writes. This avoids resetting a real user's credentials or profile.
+- **Build representative examples through domain services.** Ticket transitions, replies, assignment, collaboration, archive/restore, and SLA acknowledgement use the application services so history and clock invariants remain aligned. The entire seed run is transaction-wrapped.
+
+## Reversals and corrections
+
+No genuine architecture or business-rule reversal has been verified in the project history, so none is invented here. There have been implementation corrections, including fixing the bulk-action URL name after a runtime `NoReverseMatch` and correcting a CSV test assertion after it checked a URL name instead of the rendered URL. These were defect/test corrections, not decisions to replace an earlier design.
