@@ -27,7 +27,7 @@
 
   document.querySelectorAll("[data-password-toggle]").forEach((button) => {
     button.addEventListener("click", () => {
-      const input = document.querySelector(button.getAttribute("aria-controls"));
+      const input = document.getElementById(button.getAttribute("aria-controls"));
       if (!input) return;
       const reveal = input.type === "password";
       input.type = reveal ? "text" : "password";

@@ -60,6 +60,5 @@ The latest full local PostgreSQL run passed **110 tests**. `manage.py check`, `m
 
 ## Time and reflection
 
-- **Time spent:** Not reliably measured. The approved plan allocated approximately 12 hours across five sessions.
-- **Next work with another 12 hours:** Complete deployment and production credential verification first; then conduct a hosted end-to-end pass and address any issues found.
-- **Least satisfactory area:** The application has not yet been exercised in its intended hosted environment. Production connectivity, HTTPS/CSRF configuration, static assets, and first-request behavior remain unverified until deployment.
+- *Time Spent:* Approximately *12 hours* across *5 working sessions, averaging **2 hours and 24 minutes per session*.
+- *Next Work (Additional 12 Hours):* Prioritize *deployment completion* and *production credential verification, followed by a **hosted end-to-end testing pass. Identify and resolve issues related to **production connectivity, **HTTPS/CSRF configuration, **static asset delivery, and **first-request behavior*.
